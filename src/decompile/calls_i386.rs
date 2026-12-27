@@ -9,6 +9,14 @@
 //! word whose store is not found makes the argument list incomplete;
 //! without it, the stored words from the stack pointer up are shown as a
 //! guess.
+//!
+//! A function that ends in `jmp [slot]` through an import's slot, with the
+//! stack pointer where it was at entry, hands its caller's frame to the
+//! import: [`import_tail_calls`]. The import reads its arguments where the
+//! function has its own, and returns to the function's caller.
+//!
+//! A word can also be what an earlier call left there, or four bytes the
+//! function pushed to get stack ([`mark_leftovers`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,8 +25,9 @@ use crate::ir::{BinaryOp, CallConvention, I386Basis, I386Call};
 use super::super::hir::{ArgLoc, CallSite, Class, Function, Op, Value, ValueId};
 use super::super::origin::{Basis, EMPTY_ORIGIN, InsnIx};
 use super::{
-    ArgPlace, Confidence, Frame, MAX_STACK_ARGUMENTS, MAX_STORE_WALK, RecoveredArg, Source,
-    entry_stack_offset, narrow_argument, register,
+    ArgPlace, CallTable, Confidence, Frame, MAX_STACK_ARGUMENTS, MAX_STORE_WALK, RecoveredArg,
+    RecoveredCall, Source, entry_stack_offset, entry_value, narrow_argument, register,
+    unnamed_may_change,
 };
 
 /// Most stack words one call with a fixed count shows.
@@ -76,6 +85,7 @@ fn peeled_constant_offset(function: &Function, value: ValueId) -> (ValueId, i64)
 pub(super) fn arguments(
     function: &Function,
     site: &CallSite,
+    words: &[ValueId],
     frame: Option<&Frame>,
     call: I386Call,
     calls_at: &BTreeSet<InsnIx>,
@@ -105,6 +115,7 @@ pub(super) fn arguments(
             return (args, source);
         };
         args.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Register(var),
             value: narrow_argument(function, arg.value, calls_at),
             confidence,
@@ -116,6 +127,24 @@ pub(super) fn arguments(
         None => MAX_STACK_ARGUMENTS,
     };
     if wanted == 0 {
+        return (args, source);
+    }
+    if !words.is_empty() {
+        // A tail call: the words are the ones the jump leaves in place.
+        args.extend(
+            words
+                .iter()
+                .enumerate()
+                .map(|(index, &value)| RecoveredArg {
+                    unknown: false,
+                    place: ArgPlace::Stack {
+                        offset: (4 * index) as u32,
+                    },
+                    value,
+                    confidence,
+                    float: None,
+                }),
+        );
         return (args, source);
     }
     let Some(frame) = frame else {
@@ -134,9 +163,25 @@ pub(super) fn arguments(
     // previous call, at a join, or at anything else that is not a store.
     // A store that writes part of a word not yet found leaves that word
     // unknown.
-    let mut slots: Vec<Option<Option<crate::decompile::hir::ValueId>>> = vec![None; wanted];
+    let mut slots: Vec<Option<Option<ValueId>>> = vec![None; wanted];
     let mut memory = site.mem;
     for _ in 0..MAX_STORE_WALK {
+        if let Some(store) = string_store(function, memory, frame.sp) {
+            // `rep movsd` into an argument that is a structure: its words
+            // are not what an earlier store left there.
+            let Some((offset, bytes)) = store.bytes else {
+                break;
+            };
+            let relative = offset.wrapping_sub(sp_at_call);
+            for (slot, found) in slots.iter_mut().enumerate() {
+                let start = 4 * slot as i64;
+                if found.is_none() && relative < start + 4 && relative + bytes > start {
+                    *found = Some(None);
+                }
+            }
+            memory = store.before;
+            continue;
+        }
         let Some(Op::Store { mem_in, addr, v }) =
             function.values.get(memory as usize).map(|value| &value.op)
         else {
@@ -195,6 +240,7 @@ pub(super) fn arguments(
             }
         }
         args.push(RecoveredArg {
+            unknown: false,
             place: ArgPlace::Stack {
                 offset: (4 * index) as u32,
             },
@@ -204,6 +250,183 @@ pub(super) fn arguments(
         });
     }
     (args, source)
+}
+
+/// What a string instruction stores.
+struct StringStore {
+    /// The memory before it.
+    before: ValueId,
+    /// The offset of its first byte from the stack pointer at entry and the
+    /// number of bytes. `None` where the start, the count or the direction
+    /// is not known: any byte may then have changed.
+    bytes: Option<(i64, i64)>,
+}
+
+/// The string instruction that left the memory `memory`.
+fn string_store(function: &Function, memory: ValueId, sp: VarId) -> Option<StringStore> {
+    let op = |value: ValueId| function.values.get(value as usize).map(|value| &value.op);
+    let intrinsic = match op(memory)? {
+        Op::Result { of, .. } => op(*of)?,
+        other => other,
+    };
+    let Op::Intrinsic { name, args } = intrinsic else {
+        return None;
+    };
+    let IntrinsicDef::Effect { effect, reads, .. } = function.intrinsics.get(*name as usize)?
+    else {
+        return None;
+    };
+    let Effect::X86String {
+        op: operation,
+        element_bits,
+        repeat,
+        ia32: true,
+    } = effect.as_ref()
+    else {
+        return None;
+    };
+    if !operation.writes_memory() {
+        return None;
+    }
+    let read = |variable: &Variable| {
+        let is_it = |var: &VarId| {
+            function
+                .vars
+                .get(usize::from(*var))
+                .is_some_and(|var| var.variable == *variable)
+        };
+        let index = reads.iter().position(is_it)?;
+        args.get(index).copied()
+    };
+    let register = |register: X86Implicit| {
+        read(&Variable::Register {
+            root: register.root(true).to_owned(),
+        })
+    };
+    let bytes = || {
+        let start = entry_stack_offset(function, register(X86Implicit::Di)?, sp)?;
+        let count = match repeat {
+            X86Repeat::None => 1,
+            _ => match op(register(X86Implicit::C)?)? {
+                Op::Const(count) => i64::try_from(count.get()).ok()?,
+                _ => return None,
+            },
+        };
+        // The convention has the flag clear at entry, and only `std` and
+        // `popf` set it.
+        let is_upward = match op(read(&Variable::DirectionFlag)?)? {
+            Op::Const(flag) => flag.get() == 0,
+            Op::LiveIn(_) => true,
+            _ => false,
+        };
+        let bytes = count.checked_mul(i64::from(*element_bits / 8))?;
+        is_upward.then_some((start, bytes))
+    };
+    Some(StringStore {
+        before: read(&Variable::Memory)?,
+        bytes: bytes(),
+    })
+}
+
+/// Mark as a guess each stack argument that is what EAX, ECX or EDX held
+/// at the entry of the function, where the callee is not known to read the
+/// word (from 0.2.5). `push ecx` in front of `push 1; call f; add esp, 8`
+/// may be an argument the callee has no use for, or four bytes of stack:
+/// the text shows `/*?*/ ecx`, and the register is no parameter for it
+/// ([`only_a_leftover`]). A value the function has computed stays as it is: it was
+/// computed to be passed.
+///
+/// ECX in front of the EDX of a callee that reads EDX alone
+/// ([`I386Call::edx_alone`]) is a guess whatever it holds, as on x86-64 a
+/// register before the last one the callee reads: it has its place in the
+/// list for EDX's sake.
+pub(in crate::decompile) fn mark_leftovers(function: &Function, table: &mut CallTable) {
+    let volatile = ["eax", "ecx", "edx"].map(|root| register(function, root));
+    for call in &mut table.calls {
+        let Some(CallConvention::I386(convention)) = call.convention else {
+            continue;
+        };
+        for arg in &mut call.args {
+            let guess = match arg.place {
+                ArgPlace::Stack { offset } => {
+                    matches!(function.value(arg.value).op, Op::LiveIn(var)
+                        if volatile.contains(&Some(var)))
+                        && !convention.reads_word(offset / 4)
+                }
+                ArgPlace::Register(var) => convention.edx_alone && volatile[1] == Some(var),
+            };
+            if guess {
+                arg.confidence = Confidence::Low;
+            }
+        }
+    }
+}
+
+/// Show the low bits alone of an argument of which the function wrote no
+/// more, where the rest is what EAX, ECX or EDX held at its entry and `own`,
+/// the function's own convention, does not take that register (from 0.2.5).
+/// `mov cx, [eax]; push ecx; call f` passes a 16-bit value: a compiler
+/// leaves the upper bits of a narrower argument as they are. The text shows
+/// the value and, in a comment, where the upper bits come from. A function
+/// that takes the register may have meant them, and keeps the whole
+/// expression.
+pub(in crate::decompile) fn narrow_leftovers(
+    function: &Function,
+    table: &mut CallTable,
+    own: Option<CallConvention>,
+) {
+    let taken: &[&str] = match own {
+        Some(CallConvention::I386(own)) => own.kind.argument_registers(),
+        _ => return,
+    };
+    let left: Vec<VarId> = ["eax", "ecx", "edx"]
+        .into_iter()
+        .filter(|root| !taken.contains(root))
+        .filter_map(|root| register(function, root))
+        .collect();
+    for call in &mut table.calls {
+        if !matches!(call.convention, Some(CallConvention::I386(_))) {
+            continue;
+        }
+        for arg in &mut call.args {
+            if let Op::Insert { lo: 0, into, v } = function.value(arg.value).op
+                && let Op::LiveIn(var) = function.value(into).op
+                && left.contains(&var)
+                && function.value(v).class == Class::Int
+            {
+                arg.value = v;
+                call.narrowed.push((arg.place, var));
+            }
+        }
+    }
+}
+
+/// Whether the call `id` shows `operand` only as arguments [`mark_leftovers`]
+/// marked: it then does not read the register. Before 0.2.5 a stack argument
+/// of a call with a fixed count was never a guess.
+pub(in crate::decompile) fn only_a_leftover(
+    function: &Function,
+    id: ValueId,
+    call: &RecoveredCall,
+    operand: ValueId,
+) -> bool {
+    let Some(CallConvention::I386(convention)) = call.convention else {
+        return false;
+    };
+    let called = matches!(&function.value(id).op,
+        Op::Call(site) if matches!(site.target, Target::Indirect { value } if value == operand));
+    let mut shown = call
+        .args
+        .iter()
+        .filter(|arg| arg.value == operand)
+        .peekable();
+    convention.stack_words.is_some()
+        && !called
+        && shown.peek().is_some()
+        && shown.all(|arg| {
+            arg.confidence == Confidence::Low
+                && (convention.edx_alone || matches!(arg.place, ArgPlace::Stack { .. }))
+        })
 }
 
 /// The calls of a recovered table whose fixed argument count is not all
@@ -216,7 +439,7 @@ pub(in crate::decompile) fn unlocated(
     table
         .calls
         .iter()
-        .filter(|call| !call.tail && incomplete(call.convention, call.args.len()))
+        .filter(|call| incomplete(call.convention, call.args.len()))
         .filter_map(|call| {
             let address = function.insns.get(call.instruction as usize)?.address;
             Some((
