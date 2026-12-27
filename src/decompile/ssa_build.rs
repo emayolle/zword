@@ -69,6 +69,10 @@ pub struct BuildOptions {
     /// (`Arm32SystemOp::more_reads`, semantic profile bit 86): the write
     /// of the call number to R7 before `svc 0` is an input of the call.
     pub arm32_svc_registers: bool,
+    /// Keep scalar SSE operations as low-lane values instead of whole-XMM
+    /// intrinsics, so preserving the upper lanes cannot make an unrelated
+    /// unknown register value live.
+    pub x86_float_lanes: bool,
 }
 
 impl Default for BuildOptions {
@@ -80,6 +84,7 @@ impl Default for BuildOptions {
             call_results: false,
             aarch64_ccmp_flags: false,
             arm32_svc_registers: false,
+            x86_float_lanes: false,
         }
     }
 }
@@ -984,6 +989,8 @@ struct Lower<'s, S: Sink> {
     ccmp_flags: bool,
     /// `BuildOptions::arm32_svc_registers`.
     svc_registers: bool,
+    /// `BuildOptions::x86_float_lanes`.
+    x86_float_lanes: bool,
 }
 
 /// An add or subtract of two constants at `bits` whose A64 flags are
@@ -1035,6 +1042,7 @@ impl<S: Sink> Lower<'_, S> {
     fn conditional_compare(
         &mut self,
         effect: &Effect,
+        schema_version: u32,
         code: u8,
         op: BinaryOp,
         left: &Value,
@@ -1053,7 +1061,7 @@ impl<S: Sink> Lower<'_, S> {
         let Some((fixed_op, fixed_a, fixed_b)) =
             constant_nzcv(fallback, bits).filter(|_| code < 14)
         else {
-            return self.intrinsic_effect(effect);
+            return self.intrinsic_effect(effect, schema_version);
         };
         let rule = |op| match op {
             BinaryOp::Add => FlagRule::Aarch64Add,
@@ -1558,6 +1566,16 @@ impl<S: Sink> Lower<'_, S> {
     }
 
     fn value_op(&mut self, op: ValueOp, args: &[Val], bits: u16) -> Result<Val, Stop> {
+        self.value_op_class(op, args, bits, Class::Int)
+    }
+
+    fn value_op_class(
+        &mut self,
+        op: ValueOp,
+        args: &[Val],
+        bits: u16,
+        class: Class,
+    ) -> Result<Val, Stop> {
         let name = self.sink.intrinsic(|| IntrinsicDef::Value { op });
         self.sink.emit(
             Op::Intrinsic {
@@ -1569,7 +1587,7 @@ impl<S: Sink> Lower<'_, S> {
                 },
             },
             bits,
-            Class::Int,
+            class,
             Basis::Derived,
         )
     }
@@ -1671,6 +1689,77 @@ impl<S: Sink> Lower<'_, S> {
                     },
                     &[memory, address],
                     *bits,
+                )
+            }
+            Value::X86FloatConvert {
+                value,
+                from_bits,
+                to_bits,
+            } => {
+                if !matches!((*from_bits, *to_bits), (32, 64) | (64, 32)) {
+                    return Err(Stop::Malformed);
+                }
+                let inner = self.value(value, depth)?;
+                let inner = self.fit(inner, *from_bits)?;
+                self.value_op(
+                    ValueOp::X86FloatConvert {
+                        from_bits: *from_bits,
+                        to_bits: *to_bits,
+                    },
+                    &[inner],
+                    *to_bits,
+                )
+            }
+            Value::X87Float {
+                op,
+                bits,
+                integer_bits,
+                left,
+                source,
+            } => {
+                use crate::ir::X86FloatOp::{
+                    Add, Divide, FromSigned, Multiply, Subtract, ToSigned, ToSignedTruncate,
+                };
+                let (result_bits, operands) = match op {
+                    FromSigned => {
+                        let width = integer_bits.ok_or(Stop::Malformed)?;
+                        if *bits != 64 || !matches!(width, 16 | 32 | 64) {
+                            return Err(Stop::Malformed);
+                        }
+                        let inner = self.value(source, depth)?;
+                        let inner = self.fit(inner, width)?;
+                        (64, vec![inner])
+                    }
+                    ToSigned | ToSignedTruncate => {
+                        let width = integer_bits.ok_or(Stop::Malformed)?;
+                        if *bits != 64 || !matches!(width, 16 | 32 | 64) {
+                            return Err(Stop::Malformed);
+                        }
+                        let inner = self.value(source, depth)?;
+                        let inner = self.fit(inner, 64)?;
+                        (width, vec![inner])
+                    }
+                    Add | Subtract | Multiply | Divide => {
+                        if *bits != 64 || integer_bits.is_some() {
+                            return Err(Stop::Malformed);
+                        }
+                        let left = left.as_ref().ok_or(Stop::Malformed)?;
+                        let left = self.value(left, depth)?;
+                        let left = self.fit(left, 64)?;
+                        let right = self.value(source, depth)?;
+                        let right = self.fit(right, 64)?;
+                        (64, vec![left, right])
+                    }
+                    _ => return Err(Stop::Malformed),
+                };
+                self.value_op(
+                    ValueOp::X86FloatLane {
+                        op: *op,
+                        bits: *bits,
+                        integer_bits: *integer_bits,
+                    },
+                    &operands,
+                    result_bits,
                 )
             }
             Value::ByteSwap {
@@ -1776,6 +1865,29 @@ impl<S: Sink> Lower<'_, S> {
                     *bits,
                 )
             }
+            Value::PackedShift {
+                op,
+                value,
+                count,
+                bits,
+                lane_bits,
+            } => {
+                if !crate::ir::packed_shift_supports_widths(*op, *bits, *lane_bits) {
+                    return Err(Stop::Malformed);
+                }
+                let inner = self.value(value, depth)?;
+                let inner = self.fit(inner, *bits)?;
+                let count = self.value(count, depth)?;
+                let count = self.fit(count, 128)?;
+                self.value_op(
+                    ValueOp::PackedShift {
+                        op: *op,
+                        lane_bits: *lane_bits,
+                    },
+                    &[inner, count],
+                    *bits,
+                )
+            }
             Value::Arm32Add8Ge { left, right } => {
                 let left = self.value(left, depth)?;
                 let left = self.fit(left, 32)?;
@@ -1841,6 +1953,52 @@ impl<S: Sink> Lower<'_, S> {
                 let right = self.fit(right, *bits)?;
                 self.value_op(
                     ValueOp::PackedBinary {
+                        op: *op,
+                        lane_bits: *lane_bits,
+                    },
+                    &[left, right],
+                    *bits,
+                )
+            }
+            Value::PackedPack {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                if !op.supports_widths(*bits, *lane_bits) {
+                    return Err(Stop::Malformed);
+                }
+                let left = self.value(left, depth)?;
+                let left = self.fit(left, *bits)?;
+                let right = self.value(right, depth)?;
+                let right = self.fit(right, *bits)?;
+                self.value_op(
+                    ValueOp::PackedPack {
+                        op: *op,
+                        lane_bits: *lane_bits,
+                    },
+                    &[left, right],
+                    *bits,
+                )
+            }
+            Value::PackedFloat {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                if !op.supports_widths(*bits, *lane_bits) {
+                    return Err(Stop::Malformed);
+                }
+                let left = self.value(left, depth)?;
+                let left = self.fit(left, *bits)?;
+                let right = self.value(right, depth)?;
+                let right = self.fit(right, *bits)?;
+                self.value_op(
+                    ValueOp::PackedFloat {
                         op: *op,
                         lane_bits: *lane_bits,
                     },
@@ -2095,7 +2253,7 @@ impl<S: Sink> Lower<'_, S> {
             modifier2: modifier2.clone(),
             destination: Some(slice.clone()),
         };
-        let (reads, writes) = effect_access(&checked)?;
+        let (reads, writes) = effect_access(&checked, 0)?;
         let retained_reads = if S::KEEPS_INTRINSICS { reads.len() } else { 0 };
         let mut read_vars = Vec::with_capacity(retained_reads);
         let mut args = Vec::with_capacity(retained_reads);
@@ -2321,8 +2479,8 @@ impl<S: Sink> Lower<'_, S> {
     }
 
     /// Apply one IR effect to tracked state as an exact intrinsic.
-    fn intrinsic_effect(&mut self, effect: &Effect) -> Result<(), Stop> {
-        let (mut reads, writes) = effect_access(effect)?;
+    fn intrinsic_effect(&mut self, effect: &Effect, schema_version: u32) -> Result<(), Stop> {
+        let (mut reads, writes) = effect_access(effect, schema_version)?;
         if self.svc_registers
             && let Effect::Arm32System { op, .. } = effect
         {
@@ -2415,12 +2573,15 @@ impl<S: Sink> Lower<'_, S> {
         if !matches!(bits, 16 | 32 | 64) {
             return Err(Stop::Malformed);
         }
-        self.intrinsic_effect(&Effect::X86BitTest {
-            target: target.clone(),
-            index: index.clone(),
-            update: None,
-            bits,
-        })?;
+        self.intrinsic_effect(
+            &Effect::X86BitTest {
+                target: target.clone(),
+                index: index.clone(),
+                update: None,
+                bits,
+            },
+            0,
+        )?;
         let old = match target {
             Location::Register { slice } => {
                 if u16::from(slice.bits) != bits {
@@ -2641,7 +2802,7 @@ impl<S: Sink> Lower<'_, S> {
                 if self.compare_exchange(destination, source, *bits)? {
                     Ok(())
                 } else {
-                    self.intrinsic_effect(effect)
+                    self.intrinsic_effect(effect, schema_version)
                 }
             }
             // A profiling call's clobbers are a rule of the call, in the
@@ -2669,9 +2830,16 @@ impl<S: Sink> Lower<'_, S> {
                 right,
                 bits,
                 fallback,
-            } if self.ccmp_flags => {
-                self.conditional_compare(effect, *code, *op, left, right, *bits, *fallback)
-            }
+            } if self.ccmp_flags => self.conditional_compare(
+                effect,
+                schema_version,
+                *code,
+                *op,
+                left,
+                right,
+                *bits,
+                *fallback,
+            ),
             Effect::Arm32Float {
                 op,
                 bits,
@@ -2686,8 +2854,103 @@ impl<S: Sink> Lower<'_, S> {
                 operands,
                 destination.as_ref(),
             ),
-            _ => self.intrinsic_effect(effect),
+            Effect::X86Float {
+                op,
+                bits,
+                integer_bits,
+                register,
+                source,
+            } if self.x86_float_lanes
+                && !op.is_packed()
+                && x86_float_valid(*op, *bits, *integer_bits, register) =>
+            {
+                self.x86_float_lane(effect, *op, *bits, *integer_bits, register, source)
+            }
+            _ => self.intrinsic_effect(effect, schema_version),
         }
+    }
+
+    /// A scalar SSE operation as its low-lane value, written back to the
+    /// low lane of the destination XMM register; the upper lanes keep their
+    /// value through the partial write. A comparison instead writes the x86
+    /// flags value.
+    fn x86_float_lane(
+        &mut self,
+        _effect: &Effect,
+        op: crate::ir::X86FloatOp,
+        bits: u16,
+        integer_bits: Option<u16>,
+        register: &RegisterSlice,
+        source: &Value,
+    ) -> Result<(), Stop> {
+        use crate::ir::X86FloatOp::{
+            Add, Divide, FromSigned, Maximum, Minimum, Multiply, Narrow, SquareRoot, Subtract,
+            ToSigned, ToSignedTruncate, Widen,
+        };
+        let source_value = self.value(source, 0)?;
+        let source_width = op.source_bits(bits, integer_bits).ok_or(Stop::Malformed)?;
+        let source_value = self.fit(source_value, source_width)?;
+        if op.is_comparison() {
+            let root = self.sink.register(&register.root)?;
+            let root = self.sink.read(root)?;
+            let left = self.fit(root, bits)?;
+            let flags = self.value_op_class(
+                ValueOp::X86FloatCompare { op, bits },
+                &[left, source_value],
+                0,
+                Class::Flags,
+            )?;
+            let flags_var = self.sink.var(&Variable::Flags)?;
+            return self.sink.write(flags_var, flags);
+        }
+        if matches!(op, ToSigned | ToSignedTruncate) {
+            let result_bits = integer_bits.ok_or(Stop::Malformed)?;
+            let value = self.value_op_class(
+                ValueOp::X86FloatLane {
+                    op,
+                    bits,
+                    integer_bits,
+                },
+                &[source_value],
+                result_bits,
+                Class::Int,
+            )?;
+            return self.write_slice(register, value, result_bits == 32);
+        }
+        let value = match op {
+            Add | Subtract | Multiply | Divide | Minimum | Maximum => {
+                let root = self.sink.register(&register.root)?;
+                let root = self.sink.read(root)?;
+                let left = self.fit(root, bits)?;
+                self.value_op_class(
+                    ValueOp::X86FloatLane {
+                        op,
+                        bits,
+                        integer_bits,
+                    },
+                    &[left, source_value],
+                    bits,
+                    Class::Int,
+                )?
+            }
+            SquareRoot | FromSigned | Widen | Narrow => self.value_op_class(
+                ValueOp::X86FloatLane {
+                    op,
+                    bits,
+                    integer_bits,
+                },
+                &[source_value],
+                bits,
+                Class::Int,
+            )?,
+            _ => return Err(Stop::Malformed),
+        };
+        let slice = RegisterSlice {
+            root: register.root.clone(),
+            low_bit: 0,
+            bits: bits as u8,
+        };
+        self.write_slice(&slice, value, false)
     }
 
     /// A VFP operation (`Effect::Arm32Float`) as two pure values of its
@@ -2866,6 +3129,41 @@ fn value_reads<'a>(
             }
             Value::Address { address, .. } => address_reads(address, reads),
             Value::Extend { value, .. } | Value::ByteSwap { value, .. } => pending.push(value),
+            Value::X86FloatConvert {
+                value,
+                from_bits,
+                to_bits,
+            } => {
+                if !matches!((*from_bits, *to_bits), (32, 64) | (64, 32)) {
+                    return Err(Stop::Malformed);
+                }
+                pending.push(value);
+            }
+            Value::X87Float {
+                op,
+                bits,
+                integer_bits,
+                left,
+                source,
+            } => {
+                use crate::ir::X86FloatOp::{
+                    Add, Divide, FromSigned, Multiply, Subtract, ToSigned, ToSignedTruncate,
+                };
+                let valid = match op {
+                    FromSigned | ToSigned | ToSignedTruncate => {
+                        *bits == 64 && matches!(integer_bits, Some(16 | 32 | 64))
+                    }
+                    Add | Subtract | Multiply | Divide => *bits == 64 && integer_bits.is_none(),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(Stop::Malformed);
+                }
+                if let Some(left) = left {
+                    pending.push(left);
+                }
+                pending.push(source);
+            }
             Value::CountLeadingZeros { value, bits } => {
                 if !matches!(bits, 8 | 16 | 32 | 64) {
                     return Err(Stop::Malformed);
@@ -2910,6 +3208,18 @@ fn value_reads<'a>(
                 }
                 pending.push(value);
             }
+            Value::PackedShift {
+                op,
+                value,
+                count,
+                bits,
+                lane_bits,
+            } => {
+                if !crate::ir::packed_shift_supports_widths(*op, *bits, *lane_bits) {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend([value.as_ref(), count.as_ref()]);
+            }
             Value::Binary { left, right, .. } | Value::Arm32Add8Ge { left, right } => {
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
@@ -2936,6 +3246,30 @@ fn value_reads<'a>(
                 }
             }
             Value::PackedBinary {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                if !op.supports_widths(*bits, *lane_bits) {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend([left.as_ref(), right.as_ref()]);
+            }
+            Value::PackedPack {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                if !op.supports_widths(*bits, *lane_bits) {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend([left.as_ref(), right.as_ref()]);
+            }
+            Value::PackedFloat {
                 op,
                 left,
                 right,
@@ -3036,7 +3370,10 @@ pub(crate) fn x86_float_valid(
     widths && integer && register
 }
 
-fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
+fn effect_access(
+    effect: &Effect,
+    schema_version: u32,
+) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
     let mut reads = BTreeSet::new();
     let mut writes = Vec::new();
     let width_matches = |location: &Location, bits: u16| match location {
@@ -3076,12 +3413,17 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if !matches!(bits, 8 | 16 | 32 | 64) {
                 return Err(Stop::Malformed);
             }
+            let (accumulator, high) = if crate::ir::x86_32_register_schema(schema_version) {
+                ("eax", "edx")
+            } else {
+                ("rax", "rdx")
+            };
             value_reads([divisor], &mut reads)?;
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            reads.insert(register(accumulator));
+            writes.push(register(accumulator));
             if *bits != 8 {
-                reads.insert(register("rdx"));
-                writes.push(register("rdx"));
+                reads.insert(register(high));
+                writes.push(register(high));
             }
             writes.push(Variable::Flags);
         }
@@ -3142,14 +3484,19 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if !matches!(bits, 8 | 16 | 32 | 64) {
                 return Err(Stop::Malformed);
             }
+            let (accumulator, high) = if crate::ir::x86_32_register_schema(schema_version) {
+                ("eax", "edx")
+            } else {
+                ("rax", "rdx")
+            };
             value_reads([multiplier], &mut reads)?;
-            reads.insert(register("rax"));
-            writes.push(register("rax"));
+            reads.insert(register(accumulator));
+            writes.push(register(accumulator));
             if *bits != 8 {
                 if *bits == 16 {
-                    reads.insert(register("rdx"));
+                    reads.insert(register(high));
                 }
-                writes.push(register("rdx"));
+                writes.push(register(high));
             }
             writes.push(Variable::Flags);
         }
@@ -3407,7 +3754,20 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             value_reads([source, count], &mut reads)?;
             let target = location_variable(destination, &mut reads);
             reads.insert(target.clone());
-            reads.insert(Variable::Flags);
+            // A shift by a known nonzero count defines the flags it can
+            // change; only a count that may be zero leaves them as they
+            // were and so reads the incoming flags.
+            let preserves = schema_version != crate::ir::I386_ABI_IR_SCHEMA_VERSION
+                || match &**count {
+                    Value::Constant { value, .. } => {
+                        let modulus = if *bits == 64 { 63 } else { 31 };
+                        *value & modulus == 0
+                    }
+                    _ => true,
+                };
+            if preserves {
+                reads.insert(Variable::Flags);
+            }
             writes.extend([target, Variable::Flags]);
         }
         Effect::X86CompareExchange {
@@ -3436,6 +3796,12 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             if !matches!(element_bits, 8 | 16 | 32 | 64) || !repeat.valid_for(*op) {
                 return Err(Stop::Malformed);
             }
+            let (source, destination, count, accumulator) =
+                if crate::ir::x86_32_register_schema(schema_version) {
+                    ("esi", "edi", "ecx", "eax")
+                } else {
+                    ("rsi", "rdi", "rcx", "rax")
+                };
             let mut update = |root: &str, reads: &mut BTreeSet<Variable>| {
                 reads.insert(register(root));
                 writes.push(register(root));
@@ -3446,18 +3812,18 @@ fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>),
             }
             reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update("rsi", &mut reads);
+                update(source, &mut reads);
             }
             if op.reads_destination_index() {
-                update("rdi", &mut reads);
+                update(destination, &mut reads);
             }
             if *repeat != X86Repeat::None {
-                update("rcx", &mut reads);
+                update(count, &mut reads);
             }
             if *op == X86StringOp::Load {
-                update("rax", &mut reads);
+                update(accumulator, &mut reads);
             } else if op.reads_accumulator() {
-                reads.insert(register("rax"));
+                reads.insert(register(accumulator));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);
@@ -4439,6 +4805,7 @@ impl<'a> Builder<'a> {
                         darwin_stack_check: plan.darwin_stack_check,
                         ccmp_flags: self.options.aarch64_ccmp_flags,
                         svc_registers: self.options.arm32_svc_registers,
+                        x86_float_lanes: self.options.x86_float_lanes,
                     }
                     .full(instruction, self.ir.schema_version);
                     match result {
@@ -4468,6 +4835,7 @@ impl<'a> Builder<'a> {
                         darwin_stack_check: None,
                         ccmp_flags: false,
                         svc_registers: false,
+                        x86_float_lanes: false,
                     }
                     .unknown(instruction, reason);
                     match result {
@@ -5184,7 +5552,11 @@ impl<'a> Builder<'a> {
             // so under the assumed convention the call leaves DF zero.
             if matches!(
                 unknowns,
-                Unknowns::Call(CallConvention::SysvAmd64 | CallConvention::MicrosoftX64)
+                Unknowns::Call(
+                    CallConvention::SysvAmd64
+                        | CallConvention::MicrosoftX64
+                        | CallConvention::I386(_)
+                )
             ) && !restarts
                 && self.var_list()[var].variable == Variable::DirectionFlag
             {
@@ -5367,6 +5739,7 @@ impl<'a> Builder<'a> {
             );
             let ccmp_flags = self.options.aarch64_ccmp_flags;
             let svc_registers = self.options.arm32_svc_registers;
+            let x86_float_lanes = self.options.x86_float_lanes;
             let values = if unknowns != Unknowns::All {
                 Lower {
                     sink: self,
@@ -5377,6 +5750,7 @@ impl<'a> Builder<'a> {
                     darwin_stack_check,
                     ccmp_flags,
                     svc_registers,
+                    x86_float_lanes,
                 }
                 .full(instruction, schema_version)
             } else if failed {
@@ -5389,6 +5763,7 @@ impl<'a> Builder<'a> {
                     darwin_stack_check: None,
                     ccmp_flags: false,
                     svc_registers: false,
+                    x86_float_lanes: false,
                 }
                 .opaque(instruction, downgraded.unwrap_or("malformed effect"))
                 .map(|()| ControlValues::default())
@@ -5402,6 +5777,7 @@ impl<'a> Builder<'a> {
                     darwin_stack_check: None,
                     ccmp_flags: false,
                     svc_registers: false,
+                    x86_float_lanes: false,
                 }
                 .unknown(instruction, downgraded.unwrap_or("unmodeled instruction"))
             };

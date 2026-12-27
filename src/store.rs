@@ -703,7 +703,7 @@ fn analyzer_version(
         || (matches!(
             profile,
             AnalysisProfile::Current | AnalysisProfile::PrePeUnwindInCode
-        ) && format == "pe"
+        ) && matches!(format, "pe" | "macho")
             && architecture == "i386")
     {
         return PE_I386_CALLER_CLEANUP_ANALYZER;

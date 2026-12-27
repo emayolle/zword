@@ -222,13 +222,26 @@ impl<'a> Resolver<'a> {
             }
             Value::Extend { value, .. }
             | Value::ByteSwap { value, .. }
+            | Value::X86FloatConvert { value, .. }
             | Value::CountLeadingZeros { value, .. }
             | Value::RepeatLane { value, .. }
             | Value::PackedShiftLeft { value, .. } => self.observe_value(value, binding, accesses),
+            Value::X87Float { left, source, .. } => {
+                if let Some(left) = left {
+                    self.observe_value(left, binding, accesses);
+                }
+                self.observe_value(source, binding, accesses);
+            }
+            Value::PackedShift { value, count, .. } => {
+                self.observe_value(value, binding, accesses);
+                self.observe_value(count, binding, accesses);
+            }
             Value::Binary { left, right, .. }
             | Value::MultiplyHigh { left, right, .. }
             | Value::MipsDivide { left, right, .. }
             | Value::PackedBinary { left, right, .. }
+            | Value::PackedPack { left, right, .. }
+            | Value::PackedFloat { left, right, .. }
             | Value::Arm32Add8Ge { left, right }
             | Value::Select {
                 when_true: left,

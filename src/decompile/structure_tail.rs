@@ -29,7 +29,7 @@ use super::origin::AssumptionId;
 use super::pipeline::GraphSideInfo;
 
 /// Operations followed when folding an address or a stack offset.
-const MAX_FOLD_DEPTH: u32 = 32;
+const MAX_FOLD_DEPTH: u32 = 128;
 
 pub(super) fn register(function: &Function, root: &str) -> Option<VarId> {
     function
@@ -107,6 +107,7 @@ pub(super) fn entry_offset(
 pub(crate) fn joined_entry_offset(function: &Function, id: ValueId, sp: VarId) -> Option<i128> {
     let mut joins = Joins {
         assumed: Vec::new(),
+        active: Vec::new(),
         budget: MAX_STACK_JOINS,
     };
     entry_offset_with(function, id, sp, 0, Some(&mut joins))
@@ -117,6 +118,7 @@ pub(crate) fn joined_entry_offset(function: &Function, id: ValueId, sp: VarId) -
 /// may read.
 struct Joins {
     assumed: Vec<(ValueId, i128)>,
+    active: Vec<ValueId>,
     budget: u32,
 }
 
@@ -141,10 +143,13 @@ fn entry_offset_with(
         return None;
     }
     let value = function.values.get(id as usize)?;
-    if value.bits != 64 {
-        return None;
-    }
-    let signed = |constant: u128| constant as u64 as i64 as i128;
+    let signed = |constant: u128| -> Option<i128> {
+        match value.bits {
+            64 => Some(constant as u64 as i64 as i128),
+            32 => Some(i128::from(constant as u32 as i32)),
+            _ => None,
+        }
+    };
     match &value.op {
         Op::LiveIn(var) if *var == sp => Some(0),
         Op::Bin(BinaryOp::Add, a, b) => {
@@ -152,36 +157,48 @@ fn entry_offset_with(
                 entry_offset_with(function, *a, sp, depth + 1, joins.as_deref_mut()),
                 constant(function, *b, depth + 1),
             ) {
-                (Some(offset), Some(constant)) => Some(offset + signed(constant)),
+                (Some(offset), Some(constant)) => Some(offset + signed(constant)?),
                 _ => Some(
                     entry_offset_with(function, *b, sp, depth + 1, joins)?
-                        + signed(constant(function, *a, depth + 1)?),
+                        + signed(constant(function, *a, depth + 1)?)?,
                 ),
             }
         }
         Op::Bin(BinaryOp::Subtract, a, b) => Some(
             entry_offset_with(function, *a, sp, depth + 1, joins)?
-                - signed(constant(function, *b, depth + 1)?),
+                - signed(constant(function, *b, depth + 1)?)?,
         ),
         Op::Phi { inputs, .. } => {
             let joins = joins?;
             if let Some(&(_, offset)) = joins.assumed.iter().find(|(join, _)| *join == id) {
                 return Some(offset);
             }
-            if joins.budget == 0 {
+            if joins.active.contains(&id) || joins.budget == 0 {
                 return None;
             }
             joins.budget -= 1;
+            joins.active.push(id);
             let mut agreed = None;
             let mut back = Vec::new();
+            let mut failed = false;
             for &(_, input) in inputs.iter().filter(|&&(_, input)| input != id) {
                 match entry_offset_with(function, input, sp, depth + 1, Some(&mut *joins)) {
-                    Some(offset) if agreed.is_some_and(|seen| seen != offset) => return None,
+                    Some(offset) if agreed.is_some_and(|seen| seen != offset) => {
+                        failed = true;
+                        break;
+                    }
                     Some(offset) => agreed = Some(offset),
                     None => back.push(input),
                 }
             }
-            let offset = agreed?;
+            if failed {
+                joins.active.pop();
+                return None;
+            }
+            let Some(offset) = agreed else {
+                joins.active.pop();
+                return None;
+            };
             if !back.is_empty() {
                 joins.assumed.push((id, offset));
                 let agree = back.iter().all(|&input| {
@@ -190,9 +207,11 @@ fn entry_offset_with(
                 });
                 joins.assumed.pop();
                 if !agree {
+                    joins.active.pop();
                     return None;
                 }
             }
+            joins.active.pop();
             Some(offset)
         }
         _ => None,
@@ -885,6 +904,7 @@ pub fn indirect_tail_calls_after(
     let Some(sp_root) = stack_pointer(convention) else {
         return 0;
     };
+    let pointers = pointers || matches!(convention, CallConvention::I386(_));
     // Named by `calls::prepare`, not by an instruction.
     let later = |var: VarId| built.is_some_and(|built| usize::from(var) >= built);
     // A function that never names the stack pointer leaves it as it was.
@@ -985,10 +1005,15 @@ pub fn indirect_tail_calls_after(
             };
             let mut joins = Joins {
                 assumed: Vec::new(),
+                active: Vec::new(),
                 budget: MAX_STACK_JOINS,
             };
-            if entry_offset_with(function, stack, sp, 0, pointers.then_some(&mut joins)) != Some(0)
-            {
+            let offset = super::calls::entry_stack_offset(function, stack, sp)
+                .map(i128::from)
+                .or_else(|| {
+                    entry_offset_with(function, stack, sp, 0, pointers.then_some(&mut joins))
+                });
+            if offset != Some(0) {
                 continue;
             }
         }

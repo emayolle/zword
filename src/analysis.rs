@@ -273,7 +273,9 @@ impl InstructionSet {
     pub(crate) fn for_format(format: &str, architecture: &str) -> Option<Self> {
         match architecture {
             "x86_64" => Some(Self::X86),
-            "i386" if matches!(format, "elf" | "pe" | crate::xbe::FORMAT) => Some(Self::X86_32),
+            "i386" if matches!(format, "elf" | "pe" | "macho" | crate::xbe::FORMAT) => {
+                Some(Self::X86_32)
+            }
             // A 16-bit NE module is 16-bit x86 code, segmented.
             crate::ne::ARCHITECTURE if format == crate::ne::FORMAT => Some(Self::X86_16),
             // Raw ARM32 firmware views (raw_firmware) decode like ARM ELF code.
@@ -3356,7 +3358,7 @@ fn analyze_whole_function(
             | AnalysisProfile::PrePeAnySizeDirectory
             | AnalysisProfile::PeAnySizeDirectory
             | AnalysisProfile::PrePeTolerantDirectory
-    ) && image.info.format == "pe"
+    ) && matches!(image.info.format.as_str(), "pe" | "macho")
         && image.info.architecture == "i386"
     {
         return analyze_whole_function(
@@ -3666,6 +3668,8 @@ fn analyze_function_as(
             | AnalysisProfile::I386Returns
             | AnalysisProfile::I386CallerCleanup
     ) {
+        let _i386_current =
+            crate::x86_32_abi::enter_current_i386(profile == AnalysisProfile::I386CallerCleanup);
         let mut graph = analyze_function_as(
             image,
             entry,
@@ -3908,6 +3912,12 @@ fn analyze_function_as(
                 defer_text,
                 early_stack_failure,
             )?;
+            let noreturn_depth =
+                if image.info.format == "macho" && image.info.architecture == "i386" {
+                    4
+                } else {
+                    MAX_NORETURN_DEPTH
+                };
             refine(
                 image,
                 entry,
@@ -3916,7 +3926,7 @@ fn analyze_function_as(
                 go,
                 analysis_profile,
                 graph,
-                MAX_NORETURN_DEPTH,
+                noreturn_depth,
                 noreturn_closure && noreturn_closure::applies(isa),
                 defer_text,
                 early_stack_failure,
@@ -4971,8 +4981,12 @@ fn refine(
             changed |= noreturn.insert(address, evidence).is_none();
         }
         // Mach-O arm64 settles its calls over the closure but does not end
-        // a path at a call that is not proven.
-        if closure && image.info.format != "macho" {
+        // a path at a call that is not proven. Mach-O i386 has verified
+        // function starts and no closure evidence yet, so it cuts a call
+        // before the next declared function instead of reading past it.
+        if (closure && image.info.format != "macho")
+            || (image.info.format == "macho" && image.info.architecture == "i386")
+        {
             // After the calls proved not to return: a call whose callee is
             // not proven, and whose fallthrough is another function's.
             for (address, evidence) in function_end_calls(image, &graph, isa) {
@@ -5633,6 +5647,9 @@ fn infer_dispatches(
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
         }
+        ("macho", "i386") if crate::x86_32_abi::current_i386() => {
+            crate::x86_32_abi::infer_i386_dispatches(image, graph)
+        }
         _ => Vec::new(),
     }
 }
@@ -5728,6 +5745,14 @@ fn noreturn_calls_by(
             let evidence = match record.flow.as_str() {
                 "call" => {
                     direct_record_target(isa, record).and_then(|target| {
+                        if matches!(
+                            isa,
+                            InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16
+                        ) && address.checked_add(u64::from(record.size)) == Some(target)
+                        {
+                            // `call $+5` pushes its own address; it is not a call.
+                            return None;
+                        }
                         if let Some(reason) = exiting_error_call(image, block, index, target, isa)
                         {
                             return Some((
@@ -5740,10 +5765,20 @@ fn noreturn_calls_by(
                         let (reason, needs_call_site) = target_evidence(target)?;
                         let evidence = if needs_call_site {
                             let next = address.checked_add(u64::from(record.size))?;
-                            format!(
-                                "{NORETURN_WARNING_PREFIX}call at 0x{address:x} to 0x{target:x}: {reason}, and {}",
-                                dead_fallthrough(image, isa, next)?
-                            )
+                            match dead_fallthrough(image, isa, next) {
+                                Some(fallthrough) => format!(
+                                    "{NORETURN_WARNING_PREFIX}call at 0x{address:x} to 0x{target:x}: {reason}, and {fallthrough}"
+                                ),
+                                None if image.info.format == "macho"
+                                    && image.info.architecture == "i386"
+                                    && next_declared_start_soon(image, next) =>
+                                {
+                                    format!(
+                                        "{NORETURN_WARNING_PREFIX}call at 0x{address:x} to 0x{target:x}: {reason}, and a declared function starts after the call"
+                                    )
+                                }
+                                None => return None,
+                            }
                         } else {
                             format!(
                                 "{NORETURN_WARNING_PREFIX}call at 0x{address:x} to 0x{target:x}: {reason}"
@@ -5818,7 +5853,14 @@ fn noreturn_target(
     if depth == 0 {
         return None;
     }
-    proves_no_return(image, target, isa, depth - 1).map(proof_evidence)
+    proves_no_return(image, target, isa, depth - 1).map(|proof| {
+        let (reason, needs_call_site) = proof_evidence(proof);
+        // Mach-O i386 C code has no Go-style resumption through a saved
+        // return address: a closed proof ends the caller's fallthrough.
+        let needs_call_site =
+            needs_call_site && !(image.info.format == "macho" && image.info.architecture == "i386");
+        (reason, needs_call_site)
+    })
 }
 
 /// The evidence a well-known name gives that a call to `target` does not
@@ -5904,6 +5946,17 @@ impl NoReturnProof {
     }
 }
 
+/// Whether a declared function start follows `next` within a short gap of
+/// data or padding (Mach-O i386 places jump tables and alignment NOPs
+/// between a trailing no-return call and the next function).
+fn next_declared_start_soon(image: &Image, next: u64) -> bool {
+    image
+        .function_extents()
+        .range(next..)
+        .next()
+        .is_some_and(|(&start, _)| start > next && start - next <= 4096)
+}
+
 /// Evidence at a call site that the bytes after the call, at `next`, are not
 /// a continuation of the calling function: no executable byte is there, or
 /// a table of the image declares a function start there, or a trap is
@@ -5966,6 +6019,43 @@ fn after_call(
                         return Some(AfterCall::Trap(cursor));
                     }
                     Mnemonic::Nop if instruction.len() != 0 => offset += instruction.len() as u64,
+                    // Caller stack cleanup the compiler emitted after a
+                    // call it proved does not return, then padding or the
+                    // next function. No path through it returns here.
+                    Mnemonic::Add | Mnemonic::Sub
+                        if instruction.op0_kind() == iced_x86::OpKind::Register
+                            && instruction.op0_register() == iced_x86::Register::ESP
+                            && matches!(
+                                instruction.op1_kind(),
+                                iced_x86::OpKind::Immediate8
+                                    | iced_x86::OpKind::Immediate8to16
+                                    | iced_x86::OpKind::Immediate8to32
+                                    | iced_x86::OpKind::Immediate16
+                                    | iced_x86::OpKind::Immediate32
+                            ) =>
+                    {
+                        offset += instruction.len() as u64;
+                    }
+                    Mnemonic::Pop
+                        if instruction.op0_kind() == iced_x86::OpKind::Register
+                            && instruction.op0_register() != iced_x86::Register::ESP =>
+                    {
+                        offset += instruction.len() as u64;
+                    }
+                    Mnemonic::Leave => offset += instruction.len() as u64,
+                    Mnemonic::Mov
+                        if instruction.op0_kind() == iced_x86::OpKind::Register
+                            && instruction.op0_register() == iced_x86::Register::ESP
+                            && instruction.op1_kind() == iced_x86::OpKind::Register =>
+                    {
+                        offset += instruction.len() as u64;
+                    }
+                    Mnemonic::Lea
+                        if instruction.op0_kind() == iced_x86::OpKind::Register
+                            && instruction.op0_register() == iced_x86::Register::ESP =>
+                    {
+                        offset += instruction.len() as u64;
+                    }
                     _ => return None,
                 }
             }
@@ -6111,6 +6201,20 @@ fn stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64> {
                 && instruction.op0_kind() == OpKind::Memory
                 && instruction.is_ip_rel_memory_operand())
             .then(|| instruction.ip_rel_memory_address())?
+        }
+        InstructionSet::X86_32
+            if image.info.format == "macho" && crate::x86_32_abi::current_i386() =>
+        {
+            // A Mach-O i386 symbol stub: `jmp dword ptr [slot]`.
+            let mut decoder = Decoder::with_ip(32, bytes, target, DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            (instruction.code() == Code::Jmp_rm32
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == iced_x86::Register::None
+                && instruction.memory_index() == iced_x86::Register::None
+                && instruction.segment_prefix() == iced_x86::Register::None
+                && instruction.memory_displ_size() == 4)
+                .then(|| u64::from(instruction.memory_displacement32()))?
         }
         InstructionSet::Aarch64 => {
             let word = |index: usize| {
@@ -6458,6 +6562,177 @@ impl FunctionGraph {
     }
 }
 
+/// The compared selector register and upper bound of an i386 switch's
+/// primary guard, checked against the table's row count.
+fn i386_guard_selector(
+    graph: &FunctionGraph,
+    dispatch: &crate::jump_table::Dispatch,
+) -> Option<(iced_x86::Register, u32)> {
+    let record = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .find(|record| record.address == dispatch.compare_address)?;
+    let mut buffer = [0; 15];
+    let bytes = record_bytes(record, &mut buffer)?;
+    let compare = decode_x86(32, bytes, record.address);
+    let code = compare.code();
+    if !matches!(
+        code,
+        iced_x86::Code::Cmp_rm8_imm8
+            | iced_x86::Code::Cmp_rm8_imm8_82
+            | iced_x86::Code::Cmp_AL_imm8
+            | iced_x86::Code::Cmp_rm16_imm16
+            | iced_x86::Code::Cmp_AX_imm16
+            | iced_x86::Code::Cmp_rm16_imm8
+            | iced_x86::Code::Cmp_rm32_imm8
+            | iced_x86::Code::Cmp_rm32_imm32
+            | iced_x86::Code::Cmp_EAX_imm32
+    ) || !matches!(
+        compare.op0_kind(),
+        iced_x86::OpKind::Register | iced_x86::OpKind::Memory
+    ) || (compare.op0_kind() == iced_x86::OpKind::Register
+        && !matches!(compare.op0_register().size(), 1 | 2 | 4))
+    {
+        return None;
+    }
+    let immediate = compare.immediate(1) as u32;
+    let upper = match code {
+        iced_x86::Code::Cmp_rm8_imm8
+        | iced_x86::Code::Cmp_rm8_imm8_82
+        | iced_x86::Code::Cmp_AL_imm8
+        | iced_x86::Code::Cmp_rm16_imm8
+        | iced_x86::Code::Cmp_rm32_imm8 => immediate & 0xff,
+        iced_x86::Code::Cmp_rm16_imm16 | iced_x86::Code::Cmp_AX_imm16 => immediate & 0xffff,
+        _ => immediate,
+    };
+    (u64::from(upper).checked_add(1) == Some(dispatch.evidence.entries.len() as u64)).then_some((
+        if compare.op0_kind() == iced_x86::OpKind::Register {
+            compare.op0_register()
+        } else {
+            iced_x86::Register::None
+        },
+        upper,
+    ))
+}
+
+/// Whether a transfer from `record_address` to `target` is another i386
+/// guard of the same switch: the same selector and upper bound, entering
+/// the dispatch either by its taken branch (`jbe`) or its fallthrough (`ja`).
+fn i386_alternate_guard(
+    graph: &FunctionGraph,
+    record_address: u64,
+    target: u64,
+    dispatch_start: u64,
+    selector: iced_x86::Register,
+    upper: u32,
+) -> bool {
+    if target != dispatch_start {
+        return false;
+    }
+    let Some(block) = graph.blocks.iter().find(|block| {
+        block
+            .instructions
+            .iter()
+            .any(|r| r.address == record_address)
+    }) else {
+        return false;
+    };
+    let Some((branch_record, rest)) = block.instructions.split_last() else {
+        return false;
+    };
+    if branch_record.address != record_address {
+        return false;
+    }
+    let mut buffer = [0; 15];
+    let Some(branch_bytes) = record_bytes(branch_record, &mut buffer) else {
+        return false;
+    };
+    let branch = decode_x86(32, branch_bytes, branch_record.address);
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    let mut between: Vec<iced_x86::Instruction> = Vec::new();
+    let mut compare_ok = false;
+    for record in rest.iter().rev().take(8) {
+        let mut buffer = [0; 15];
+        let Some(bytes) = record_bytes(record, &mut buffer) else {
+            return false;
+        };
+        let instruction = decode_x86(32, bytes, record.address);
+        let code = instruction.code();
+        if matches!(
+            code,
+            iced_x86::Code::Cmp_rm8_imm8
+                | iced_x86::Code::Cmp_rm8_imm8_82
+                | iced_x86::Code::Cmp_AL_imm8
+                | iced_x86::Code::Cmp_rm16_imm16
+                | iced_x86::Code::Cmp_AX_imm16
+                | iced_x86::Code::Cmp_rm16_imm8
+                | iced_x86::Code::Cmp_rm32_imm8
+                | iced_x86::Code::Cmp_rm32_imm32
+                | iced_x86::Code::Cmp_EAX_imm32
+        ) && instruction.op0_kind() == iced_x86::OpKind::Register
+            && instruction.op0_register() == selector
+        {
+            let immediate = instruction.immediate(1) as u32;
+            let bound = match code {
+                iced_x86::Code::Cmp_rm8_imm8
+                | iced_x86::Code::Cmp_rm8_imm8_82
+                | iced_x86::Code::Cmp_AL_imm8
+                | iced_x86::Code::Cmp_rm16_imm8
+                | iced_x86::Code::Cmp_rm32_imm8 => immediate & 0xff,
+                iced_x86::Code::Cmp_rm16_imm16 | iced_x86::Code::Cmp_AX_imm16 => immediate & 0xffff,
+                _ => immediate,
+            };
+            if bound != upper {
+                return false;
+            }
+            let full = selector.full_register();
+            for after in &between {
+                if matches!(
+                    after.flow_control(),
+                    iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall
+                ) {
+                    return false;
+                }
+                let info = factory.info(after);
+                if info.used_registers().iter().any(|used| {
+                    used.register().full_register() == full
+                        && !matches!(
+                            used.access(),
+                            iced_x86::OpAccess::Read
+                                | iced_x86::OpAccess::CondRead
+                                | iced_x86::OpAccess::None
+                                | iced_x86::OpAccess::NoMemAccess
+                        )
+                }) {
+                    return false;
+                }
+            }
+            compare_ok = true;
+            break;
+        }
+        if matches!(
+            instruction.flow_control(),
+            iced_x86::FlowControl::Call | iced_x86::FlowControl::IndirectCall
+        ) {
+            return false;
+        }
+        between.push(instruction);
+    }
+    if !compare_ok {
+        return false;
+    }
+    match branch.code() {
+        iced_x86::Code::Jbe_rel8_32 | iced_x86::Code::Jbe_rel32_32 => {
+            branch.near_branch_target() == dispatch_start
+        }
+        iced_x86::Code::Ja_rel8_32 | iced_x86::Code::Ja_rel32_32 => {
+            branch.next_ip() == dispatch_start && branch.near_branch_target() != dispatch_start
+        }
+        _ => false,
+    }
+}
+
 /// Reject reachable transfers that can bypass the guard, including ones found
 /// only after traversing the inferred successors. `relaxed` accepts a graph
 /// that is partial only because other indirect transfers stay unresolved.
@@ -6492,6 +6767,22 @@ fn verified_dispatch(
         .find(|record| record.address == dispatch.jump_address && record.jump_table.is_some())?;
     let end = jump.address.checked_add(u64::from(jump.size))?;
     let protected = dispatch.protected_start..end;
+    let dispatch_start = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .instructions
+                .last()
+                .is_some_and(|record| record.address == dispatch.jump_address)
+        })?
+        .start;
+    let i386_guard = if dispatch.evidence.encoding == "i386_base_relative_i32" {
+        let (selector, upper) = i386_guard_selector(graph, dispatch)?;
+        Some((selector, upper))
+    } else {
+        None
+    };
     let alternate_entry = dispatch
         .evidence
         .alternate_guard_address
@@ -6527,6 +6818,18 @@ fn verified_dispatch(
                         || record.address == dispatch.compare_address
                         || protected.contains(&record.address))
                         && record.address.checked_add(u64::from(record.size)) == Some(target))
+                {
+                    continue;
+                }
+                if let Some((selector, upper)) = i386_guard
+                    && i386_alternate_guard(
+                        graph,
+                        record.address,
+                        target,
+                        dispatch_start,
+                        selector,
+                        upper,
+                    )
                 {
                     continue;
                 }
@@ -7312,7 +7615,15 @@ fn analyze_seeded_with_text<const RENDER_TEXT: bool, const DEFER_TEXT: bool>(
                         FlowControl::Call => {
                             let target = instruction.direct_target(current);
                             if let Some(target) = target {
-                                calls.insert(current, target);
+                                let x86_call_next = matches!(
+                                    isa,
+                                    InstructionSet::X86
+                                        | InstructionSet::X86_32
+                                        | InstructionSet::X86_16
+                                ) && target == next;
+                                if !x86_call_next {
+                                    calls.insert(current, target);
+                                }
                                 if let Some(mode) = instruction.arm_target_mode()
                                     && let Some(location) = source.arm32_location(target)
                                     && location != ArmLocation::Code(mode)

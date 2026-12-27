@@ -4,8 +4,9 @@
 use iced_x86::{Code, EncodingKind, Instruction, OpKind, Register};
 
 use super::{
-    BinaryOp, Effect, LiftStatus, Location, PackedBinaryOp, RegisterSlice, Value, X86FloatOp,
-    binary, effective_address_with_absolute, read, register_slice, zero_extends,
+    BinaryOp, Effect, LiftStatus, Location, PackedBinaryOp, PackedFloatOp, PackedPackOp,
+    RegisterSlice, Value, X86FloatOp, binary, effective_address_with_absolute, read,
+    register_slice_for, zero_extends,
 };
 
 const XMM_BITS: u8 = 128;
@@ -53,29 +54,319 @@ pub(super) fn lift_integer_arithmetic(
     if instruction.encoding() != EncodingKind::Legacy {
         return None;
     }
-    let (op, lane_bits) = match instruction.code() {
-        Paddb_xmm_xmmm128 => (PackedBinaryOp::Add, 8),
-        Paddw_xmm_xmmm128 => (PackedBinaryOp::Add, 16),
-        Paddd_xmm_xmmm128 => (PackedBinaryOp::Add, 32),
-        Paddq_xmm_xmmm128 => (PackedBinaryOp::Add, 64),
-        Psubb_xmm_xmmm128 => (PackedBinaryOp::Subtract, 8),
-        Psubw_xmm_xmmm128 => (PackedBinaryOp::Subtract, 16),
-        Psubd_xmm_xmmm128 => (PackedBinaryOp::Subtract, 32),
-        Psubq_xmm_xmmm128 => (PackedBinaryOp::Subtract, 64),
-        Pmullw_xmm_xmmm128 => (PackedBinaryOp::Multiply, 16),
-        Pmulld_xmm_xmmm128 => (PackedBinaryOp::Multiply, 32),
-        _ => return None,
-    };
+    if let Some(effect) = packed_variable_shift(instruction) {
+        return Some((LiftStatus::Exact, vec![effect]));
+    }
     let destination = operand(instruction, 0, XMM_BITS)?;
     let source = operand(instruction, 1, XMM_BITS)?;
-    let value = Value::PackedBinary {
+    let same_location = destination == source;
+    let left = Box::new(read(destination.clone()));
+    let right = Box::new(read(source));
+    let value = match instruction.code() {
+        Packsswb_xmm_xmmm128 => Value::PackedPack {
+            op: PackedPackOp::SignedSaturate,
+            left,
+            right,
+            bits: XMM_BITS.into(),
+            lane_bits: 8,
+        },
+        Packuswb_xmm_xmmm128 => Value::PackedPack {
+            op: PackedPackOp::UnsignedSaturate,
+            left,
+            right,
+            bits: XMM_BITS.into(),
+            lane_bits: 8,
+        },
+        Packssdw_xmm_xmmm128 => Value::PackedPack {
+            op: PackedPackOp::SignedSaturate,
+            left,
+            right,
+            bits: XMM_BITS.into(),
+            lane_bits: 16,
+        },
+        Packusdw_xmm_xmmm128 => Value::PackedPack {
+            op: PackedPackOp::UnsignedSaturate,
+            left,
+            right,
+            bits: XMM_BITS.into(),
+            lane_bits: 16,
+        },
+        _ => {
+            let (op, lane_bits) = match instruction.code() {
+                Paddb_xmm_xmmm128 => (PackedBinaryOp::Add, 8),
+                Paddw_xmm_xmmm128 => (PackedBinaryOp::Add, 16),
+                Paddd_xmm_xmmm128 => (PackedBinaryOp::Add, 32),
+                Paddq_xmm_xmmm128 => (PackedBinaryOp::Add, 64),
+                Psubb_xmm_xmmm128 => (PackedBinaryOp::Subtract, 8),
+                Psubw_xmm_xmmm128 => (PackedBinaryOp::Subtract, 16),
+                Psubd_xmm_xmmm128 => (PackedBinaryOp::Subtract, 32),
+                Psubq_xmm_xmmm128 => (PackedBinaryOp::Subtract, 64),
+                Pmullw_xmm_xmmm128 => (PackedBinaryOp::Multiply, 16),
+                Pmulld_xmm_xmmm128 => (PackedBinaryOp::Multiply, 32),
+                Pmuludq_xmm_xmmm128 => (PackedBinaryOp::MultiplyUnsignedDoubleWord, 64),
+                Pmulhuw_xmm_xmmm128 => (PackedBinaryOp::MultiplyHighUnsigned, 16),
+                Pmulhw_xmm_xmmm128 => (PackedBinaryOp::MultiplyHighSigned, 16),
+                Pcmpeqb_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 8),
+                Pcmpeqw_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 16),
+                Pcmpeqd_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 32),
+                Pcmpeqq_xmm_xmmm128 => (PackedBinaryOp::CompareEqual, 64),
+                Pcmpgtb_xmm_xmmm128 => (PackedBinaryOp::CompareGreaterSigned, 8),
+                Pcmpgtw_xmm_xmmm128 => (PackedBinaryOp::CompareGreaterSigned, 16),
+                Pcmpgtd_xmm_xmmm128 => (PackedBinaryOp::CompareGreaterSigned, 32),
+                Pcmpgtq_xmm_xmmm128 => (PackedBinaryOp::CompareGreaterSigned, 64),
+                _ => return None,
+            };
+            if op == PackedBinaryOp::CompareEqual && same_location {
+                // Every lane compared with itself is equal: all ones.
+                binary(
+                    BinaryOp::Subtract,
+                    Value::Constant {
+                        value: 0,
+                        bits: XMM_BITS.into(),
+                    },
+                    Value::Constant {
+                        value: 1,
+                        bits: XMM_BITS.into(),
+                    },
+                    XMM_BITS.into(),
+                )
+            } else {
+                Value::PackedBinary {
+                    op,
+                    left,
+                    right,
+                    bits: XMM_BITS.into(),
+                    lane_bits,
+                }
+            }
+        }
+    };
+    Some((LiftStatus::Exact, vec![write(destination, value, false)]))
+}
+
+fn packed_variable_shift(instruction: &Instruction) -> Option<Effect> {
+    use Code::*;
+    let (op, lane_bits) = match instruction.code() {
+        Psllw_xmm_xmmm128 => (BinaryOp::ShiftLeft, 16),
+        Pslld_xmm_xmmm128 => (BinaryOp::ShiftLeft, 32),
+        Psllq_xmm_xmmm128 => (BinaryOp::ShiftLeft, 64),
+        Psrlw_xmm_xmmm128 => (BinaryOp::ShiftRight, 16),
+        Psrld_xmm_xmmm128 => (BinaryOp::ShiftRight, 32),
+        Psrlq_xmm_xmmm128 => (BinaryOp::ShiftRight, 64),
+        Psraw_xmm_xmmm128 => (BinaryOp::ShiftArithmeticRight, 16),
+        Psrad_xmm_xmmm128 => (BinaryOp::ShiftArithmeticRight, 32),
+        _ => return None,
+    };
+    if instruction.op_count() != 2 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if !destination.is_xmm() || destination.number() >= 16 {
+        return None;
+    }
+    if instruction.op1_kind() == OpKind::Register && !instruction.op1_register().is_xmm() {
+        return None;
+    }
+    let destination = Location::Register {
+        slice: xmm(destination, XMM_BITS),
+    };
+    let count = operand(instruction, 1, 64)?;
+    let value = Value::PackedShift {
         op,
-        left: Box::new(read(destination.clone())),
-        right: Box::new(read(source)),
+        value: Box::new(read(destination.clone())),
+        count: Box::new(read(count)),
         bits: XMM_BITS.into(),
         lane_bits,
     };
-    Some((LiftStatus::Exact, vec![write(destination, value, false)]))
+    Some(write(destination, value, false))
+}
+
+/// Extra i386 SSE operations: packed floating-point arithmetic and
+/// comparisons, scalar compare masks, and lane duplication.
+pub(super) fn lift_i386_extra(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Code::*;
+    if instruction.encoding() != EncodingKind::Legacy {
+        return None;
+    }
+    let packed_float = |op: PackedFloatOp, lane_bits: u16| -> Option<Vec<Effect>> {
+        if instruction.op_count() < 2 || instruction.op0_kind() != OpKind::Register {
+            return None;
+        }
+        let destination = instruction.op0_register();
+        if !destination.is_xmm() || destination.number() >= 16 {
+            return None;
+        }
+        if instruction.op1_kind() == OpKind::Register && !instruction.op1_register().is_xmm() {
+            return None;
+        }
+        let destination = Location::Register {
+            slice: xmm(destination, XMM_BITS),
+        };
+        let source = operand(instruction, 1, XMM_BITS)?;
+        let value = Value::PackedFloat {
+            op,
+            left: Box::new(read(destination.clone())),
+            right: Box::new(read(source)),
+            bits: XMM_BITS.into(),
+            lane_bits,
+        };
+        Some(vec![write(destination, value, false)])
+    };
+    let effects = match instruction.code() {
+        Addps_xmm_xmmm128 => packed_float(PackedFloatOp::Add, 32)?,
+        Addpd_xmm_xmmm128 => packed_float(PackedFloatOp::Add, 64)?,
+        Subps_xmm_xmmm128 => packed_float(PackedFloatOp::Subtract, 32)?,
+        Subpd_xmm_xmmm128 => packed_float(PackedFloatOp::Subtract, 64)?,
+        Mulps_xmm_xmmm128 => packed_float(PackedFloatOp::Multiply, 32)?,
+        Mulpd_xmm_xmmm128 => packed_float(PackedFloatOp::Multiply, 64)?,
+        Divps_xmm_xmmm128 => packed_float(PackedFloatOp::Divide, 32)?,
+        Divpd_xmm_xmmm128 => packed_float(PackedFloatOp::Divide, 64)?,
+        Minps_xmm_xmmm128 => packed_float(PackedFloatOp::Minimum, 32)?,
+        Minpd_xmm_xmmm128 => packed_float(PackedFloatOp::Minimum, 64)?,
+        Maxps_xmm_xmmm128 => packed_float(PackedFloatOp::Maximum, 32)?,
+        Maxpd_xmm_xmmm128 => packed_float(PackedFloatOp::Maximum, 64)?,
+        Cmpps_xmm_xmmm128_imm8 => {
+            let op = PackedFloatOp::from_predicate(instruction.immediate8())?;
+            packed_float(op, 32)?
+        }
+        Cmppd_xmm_xmmm128_imm8 => {
+            let op = PackedFloatOp::from_predicate(instruction.immediate8())?;
+            packed_float(op, 64)?
+        }
+        Cmpss_xmm_xmmm32_imm8 => {
+            let op = PackedFloatOp::from_predicate(instruction.immediate8())?;
+            scalar_float_compare(instruction, op, 32)?
+        }
+        Cmpsd_xmm_xmmm64_imm8 => {
+            let op = PackedFloatOp::from_predicate(instruction.immediate8())?;
+            scalar_float_compare(instruction, op, 64)?
+        }
+        Movddup_xmm_xmmm64 => {
+            if instruction.op_count() != 2 || instruction.op0_kind() != OpKind::Register {
+                return None;
+            }
+            let destination = instruction.op0_register();
+            if !destination.is_xmm() || destination.number() >= 16 {
+                return None;
+            }
+            if instruction.op1_kind() == OpKind::Register && !instruction.op1_register().is_xmm() {
+                return None;
+            }
+            let destination = Location::Register {
+                slice: xmm(destination, XMM_BITS),
+            };
+            let source = operand(instruction, 1, 64)?;
+            let value = Value::RepeatLane {
+                value: Box::new(read(source)),
+                bits: XMM_BITS.into(),
+                lane_bits: 64,
+            };
+            vec![write(destination, value, false)]
+        }
+        Movshdup_xmm_xmmm128 | Movsldup_xmm_xmmm128 => {
+            if instruction.op_count() != 2 || instruction.op0_kind() != OpKind::Register {
+                return None;
+            }
+            let destination = instruction.op0_register();
+            if !destination.is_xmm() || destination.number() >= 16 {
+                return None;
+            }
+            if instruction.op1_kind() == OpKind::Register && !instruction.op1_register().is_xmm() {
+                return None;
+            }
+            let destination = Location::Register {
+                slice: xmm(destination, XMM_BITS),
+            };
+            let source = operand(instruction, 1, XMM_BITS)?;
+            let first = if instruction.code() == Movshdup_xmm_xmmm128 {
+                1
+            } else {
+                0
+            };
+            let constant = |value: u64| Value::Constant {
+                value,
+                bits: XMM_BITS.into(),
+            };
+            let extracted = |index: u16| -> Value {
+                let loaded = read(source.clone());
+                let shifted = if index == 0 {
+                    loaded
+                } else {
+                    binary(
+                        BinaryOp::ShiftRight,
+                        loaded,
+                        constant(u64::from(index) * 32),
+                        XMM_BITS.into(),
+                    )
+                };
+                binary(
+                    BinaryOp::And,
+                    shifted,
+                    constant(u64::from(u32::MAX)),
+                    XMM_BITS.into(),
+                )
+            };
+            let placed = |lane: u16, shift: u16| -> Value {
+                let values = extracted(lane);
+                if shift == 0 {
+                    values
+                } else {
+                    binary(
+                        BinaryOp::ShiftLeft,
+                        values,
+                        constant(u64::from(shift)),
+                        XMM_BITS.into(),
+                    )
+                }
+            };
+            let low = binary(
+                BinaryOp::Or,
+                placed(first, 0),
+                placed(first, 32),
+                XMM_BITS.into(),
+            );
+            let high = binary(
+                BinaryOp::Or,
+                placed(first + 2, 64),
+                placed(first + 2, 96),
+                XMM_BITS.into(),
+            );
+            let value = binary(BinaryOp::Or, low, high, XMM_BITS.into());
+            vec![write(destination, value, false)]
+        }
+        _ => return None,
+    };
+    Some(effects)
+}
+
+fn scalar_float_compare(
+    instruction: &Instruction,
+    op: PackedFloatOp,
+    lane_bits: u16,
+) -> Option<Vec<Effect>> {
+    if instruction.op_count() < 2 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if !destination.is_xmm() || destination.number() >= 16 {
+        return None;
+    }
+    if instruction.op1_kind() == OpKind::Register && !instruction.op1_register().is_xmm() {
+        return None;
+    }
+    let lane = u8::try_from(lane_bits).ok()?;
+    let destination = Location::Register {
+        slice: xmm(destination, lane),
+    };
+    let source = operand(instruction, 1, lane)?;
+    let value = Value::PackedFloat {
+        op,
+        left: Box::new(read(destination.clone())),
+        right: Box::new(read(source)),
+        bits: lane_bits,
+        lane_bits,
+    };
+    Some(vec![write(destination, value, false)])
 }
 
 /// Legacy SSE scalar floating-point arithmetic, comparisons and
@@ -127,7 +418,8 @@ pub(super) fn lift_float(instruction: &Instruction) -> Option<Vec<Effect>> {
     let destination = instruction.op0_register();
     let register = if op.to_integer() {
         let width = u8::try_from(integer_bits?).ok()?;
-        register_slice(destination).filter(|slice| slice.bits == width && slice.low_bit == 0)?
+        register_slice_for(instruction, destination)
+            .filter(|slice| slice.bits == width && slice.low_bit == 0)?
     } else {
         if !destination.is_xmm() || destination.number() >= 16 {
             return None;
@@ -238,7 +530,7 @@ fn operand(instruction: &Instruction, index: u32, bits: u8) -> Option<Location> 
             let slice = if register.is_xmm() && register.number() < 16 {
                 xmm(register, bits)
             } else {
-                register_slice(register).filter(|slice| slice.bits == bits)?
+                register_slice_for(instruction, register).filter(|slice| slice.bits == bits)?
             };
             Some(Location::Register { slice })
         }
@@ -270,6 +562,7 @@ fn write(destination: Location, value: Value, zero_extend_upper: bool) -> Effect
 mod tests {
     use iced_x86::{Decoder, DecoderOptions};
 
+    use super::super::register_slice;
     use super::*;
 
     fn decode(bytes: &[u8]) -> Instruction {

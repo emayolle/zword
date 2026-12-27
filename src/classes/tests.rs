@@ -854,3 +854,19 @@ fn pe32_exception_type_tables_are_not_vtables() {
         assert!(!model.by_address.contains_key(&0x40_2408));
     }
 }
+
+/// Devirtualization requires one code target across a class's primary
+/// table and every class derived from it in the image.
+#[test]
+fn devirtualized_target_is_the_same_slot_in_every_derived_class() {
+    let model = model();
+    let animal = model.class("Animal").unwrap();
+    let puppy = model.class("Puppy").unwrap();
+    // Animal's slot 1 is 0x1020 in Animal, Dog and Puppy.
+    assert_eq!(model.devirtualized_target(animal, 1), Some(0x1020));
+    // Animal's slot 0 is 0x1000 in Animal but 0x1010 in Dog.
+    assert_eq!(model.devirtualized_target(animal, 0), None);
+    // Puppy has no descendants.
+    assert_eq!(model.devirtualized_target(puppy, 0), Some(0x1030));
+    assert_eq!(model.devirtualized_target(puppy, 7), None);
+}

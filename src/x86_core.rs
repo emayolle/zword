@@ -16,7 +16,7 @@ use super::{
     RegisterSlice, SelectCondition, Value, X86BitUpdate, X86Flag, X86Repeat, X86StringOp,
     X86SystemOp, binary, binary_constant, effective_address_with_absolute, is_near_branch,
     lift_control_flow, lift_sequential, location_bits, operand_immediate, operand_location_with,
-    read, register_slice, unsupported, x86_integer_bits, zero_extends,
+    read, register_slice, register_slice_for, unsupported, x86_integer_bits, zero_extends,
 };
 
 /// The arithmetic flags, tracked together. x87 condition bits are excluded.
@@ -485,7 +485,7 @@ fn count_modulus(bits: u16) -> u64 {
     if bits == 64 { 64 } else { 32 }
 }
 
-fn lift_rotate(instruction: &Instruction, op: BinaryOp) -> Option<Vec<Effect>> {
+pub(crate) fn lift_rotate(instruction: &Instruction, op: BinaryOp) -> Option<Vec<Effect>> {
     if instruction.op_count() != 2 {
         return None;
     }
@@ -511,7 +511,7 @@ fn lift_rotate(instruction: &Instruction, op: BinaryOp) -> Option<Vec<Effect>> {
     Some(effects)
 }
 
-fn lift_rotate_carry(instruction: &Instruction, left: bool) -> Option<Vec<Effect>> {
+pub(crate) fn lift_rotate_carry(instruction: &Instruction, left: bool) -> Option<Vec<Effect>> {
     if instruction.op_count() != 2 {
         return None;
     }
@@ -526,7 +526,7 @@ fn lift_rotate_carry(instruction: &Instruction, left: bool) -> Option<Vec<Effect
     }])
 }
 
-fn lift_double_shift(instruction: &Instruction, left: bool) -> Option<Vec<Effect>> {
+pub(crate) fn lift_double_shift(instruction: &Instruction, left: bool) -> Option<Vec<Effect>> {
     if instruction.op_count() != 3 {
         return None;
     }
@@ -933,7 +933,7 @@ pub(super) fn bounded_opaque(instruction: &Instruction, reason: &str) -> (LiftSt
             continue;
         }
         let register = used.register();
-        if let Some(slice) = register_slice(register) {
+        if let Some(slice) = register_slice_for(instruction, register) {
             registers.insert(String::from(slice.root));
         } else if register.is_vector_register() {
             // Only XMM0-XMM15 are tracked; their roots cover the low 128

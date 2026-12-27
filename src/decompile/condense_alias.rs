@@ -337,6 +337,22 @@ impl Aliasing {
             .is_some_and(|(base, offset)| self.private_frame(base, offset, bytes))
     }
 
+    /// The entry-stack offset and byte width of a plain access wholly inside
+    /// this function's unescaped frame.
+    pub(crate) fn private_stack_range(
+        &self,
+        function: &Function,
+        id: ValueId,
+    ) -> Option<(i128, i128)> {
+        if self.is_rmw(id) {
+            return None;
+        }
+        let (address, bytes) = access(function, id)?;
+        let (base, offset) = split(function, address)?;
+        self.private_frame(base, offset, bytes)
+            .then_some((offset, bytes))
+    }
+
     /// Whether running the plain store `store` leaves the bytes the load
     /// `load` reads unchanged, whatever the addresses' values.
     pub(crate) fn store_misses_load(

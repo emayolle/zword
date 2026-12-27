@@ -44,7 +44,7 @@
 //! [__imp__X]` on every path), as the x86-64 graph annotation does for
 //! RIP-relative slots.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iced_x86::{
@@ -65,6 +65,37 @@ use crate::pe_metadata::PeImportTarget;
 /// Prefix of the graph warning that lists, per direct callee, what its
 /// code shows about its stack and register interface.
 pub const CALLEE_STACK_WARNING_PREFIX: &str = "i386 callee stack: ";
+
+/// Prefix of the warning that records an indirect call resolved through
+/// the vtable of its `this` method's static class.
+pub const VIRTUAL_CALL_WARNING_PREFIX: &str = "i386 virtual call: ";
+
+/// Prefix of the warning that records an indirect call whose target is
+/// computed but whose caller-side effects Darwin's cdecl fixes.
+pub const INDIRECT_CALL_WARNING_PREFIX: &str = "i386 indirect call: ";
+
+thread_local! {
+    /// Whether one Mach-O i386 analysis runs with the current i386 rules
+    /// (devirtualization and switch-table recovery).
+    static CURRENT_I386: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Restores the previous Mach-O i386 current-rules scope when dropped.
+pub(crate) struct CurrentI386(bool);
+
+impl Drop for CurrentI386 {
+    fn drop(&mut self) {
+        CURRENT_I386.with(|cell| cell.set(self.0));
+    }
+}
+
+pub(crate) fn enter_current_i386(active: bool) -> CurrentI386 {
+    CurrentI386(CURRENT_I386.with(|cell| cell.replace(active)))
+}
+
+pub(crate) fn current_i386() -> bool {
+    CURRENT_I386.with(Cell::get)
+}
 
 /// The convention of one modeled call.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -141,6 +172,10 @@ pub enum I386Basis {
     /// (observed): `__guard_check_icall_fptr`, called with the target in
     /// ECX and removing nothing.
     GuardCheck,
+    /// The target platform's 32-bit x86 ABI (observed): Darwin i386 is
+    /// caller-clean (`__cdecl`), so the callee removes nothing and the
+    /// caller owns its stack frame.
+    PlatformAbi,
 }
 
 impl I386Basis {
@@ -154,6 +189,7 @@ impl I386Basis {
             Self::OwnReturns => "own returns",
             Self::OwnEntry => "own entry registers",
             Self::GuardCheck => "load config guard check",
+            Self::PlatformAbi => "platform ABI",
         }
     }
 }
@@ -430,12 +466,849 @@ fn index_of(register: Register) -> Option<usize> {
 // Graph annotation (analysis)
 // ---------------------------------------------------------------------------
 
+/// The class a mangled C++ member symbol names, when the model has it.
+fn member_class(model: &crate::classes::ClassModel, raw: &str) -> Option<usize> {
+    if !raw.starts_with("_Z") {
+        return None;
+    }
+    let symbol = crate::classes::demangle::itanium_symbol(raw)?;
+    if symbol.special.is_some() {
+        return None;
+    }
+    model.class(symbol.scope.as_deref()?)
+}
+
+/// The class of a mangled member function's `this`, when the symbol names
+/// one (not a constructor or destructor) and the class is in the model.
+fn entry_class(model: &crate::classes::ClassModel, raw: &str) -> Option<usize> {
+    if !raw.starts_with("_Z") {
+        return None;
+    }
+    let symbol = crate::classes::demangle::itanium_symbol(raw)?;
+    if symbol.structor.is_some() || symbol.special.is_some() {
+        return None;
+    }
+    model.class(symbol.scope.as_deref()?)
+}
+
+/// How Darwin i386 calls move the stack pointer in these walks.
+fn caller_clean_step(
+    _record: &InstructionRecord,
+    instruction: &Instruction,
+    _state: &State,
+) -> CallStep {
+    if instruction.op0_kind() == OpKind::NearBranch32
+        && instruction.near_branch_target() == instruction.next_ip()
+    {
+        CallStep::Pops(-4)
+    } else {
+        CallStep::Pops(0)
+    }
+}
+
+/// Infer the class of `this`'s pointer fields from direct calls: when a
+/// field `[this + offset]` is passed as the `this` argument of a direct
+/// call to a class's member function, that field is a pointer to that
+/// class (or a class derived from it, which the slot check handles).
+fn infer_field_classes(
+    classes: &crate::classes::AnalysisClasses,
+    graph: &FunctionGraph,
+) -> BTreeMap<i64, usize> {
+    let model = &classes.model;
+    let mut found: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut conflicts: BTreeSet<i64> = BTreeSet::new();
+    let mut cache: HashMap<u64, Option<usize>> = HashMap::new();
+    let _ = walk(
+        graph,
+        &mut caller_clean_step,
+        &mut |record, instruction, state| {
+            if record.flow != "call" || instruction.op0_kind() != OpKind::NearBranch32 {
+                return;
+            }
+            let target = instruction.near_branch_target();
+            if target == instruction.next_ip() {
+                return;
+            }
+            let class = *cache.entry(target).or_insert_with(|| {
+                classes
+                    .symbols
+                    .get(&target)
+                    .and_then(|raw| member_class(model, raw))
+            });
+            let Some(class) = class else {
+                return;
+            };
+            let Some(esp) = state.esp else {
+                return;
+            };
+            let Some(RegFact::Object(ObjectOrigin::Field(offset))) =
+                state.memory.get(&esp).copied()
+            else {
+                return;
+            };
+            if conflicts.contains(&offset) {
+                return;
+            }
+            match found.get(&offset) {
+                Some(&known) if known != class => {
+                    found.remove(&offset);
+                    conflicts.insert(offset);
+                }
+                Some(_) => {}
+                None => {
+                    found.insert(offset, class);
+                }
+            }
+        },
+        &|_| false,
+    );
+    found
+}
+
+/// Resolve a Mach-O i386 method's indirect calls through a vtable when the
+/// object is `this` or a pointer field of `this`, the field's class is
+/// named by a direct member call, and every class derived from that class
+/// in the image has the same slot value. The resolved warning is evidence;
+/// a graph partial only for those calls becomes complete, while any other
+/// gap keeps it partial.
+fn resolve_virtual_calls(image: &Image, graph: &mut FunctionGraph) {
+    if image.info.format != "macho"
+        || !graph
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("unresolved indirect call at "))
+    {
+        return;
+    }
+    let Some(classes) = image.analysis_classes() else {
+        return;
+    };
+    let Some(raw) = classes.symbols.get(&graph.entry) else {
+        return;
+    };
+    let Some(entry) = entry_class(&classes.model, raw) else {
+        return;
+    };
+    let fields = infer_field_classes(&classes, graph);
+    let mut sites = Vec::new();
+    let _ = walk(
+        graph,
+        &mut caller_clean_step,
+        &mut |record, instruction, state| {
+            if record.flow != "indirect_call"
+                || instruction.code() != Code::Call_rm32
+                || instruction.op0_kind() != OpKind::Memory
+                || instruction.memory_index() != Register::None
+            {
+                return;
+            }
+            let Some(base) = index_of(instruction.memory_base()) else {
+                return;
+            };
+            let Some(RegFact::Vtable(origin)) = state.values[base] else {
+                return;
+            };
+            let class = match origin {
+                ObjectOrigin::This => Some(entry),
+                ObjectOrigin::Field(offset) => fields.get(&offset).copied(),
+            };
+            let Some(class) = class else {
+                return;
+            };
+            let displacement = i64::from(instruction.memory_displacement32() as i32);
+            if displacement < 0 || displacement % 4 != 0 {
+                return;
+            }
+            sites.push((record.address, (displacement / 4) as usize, class));
+        },
+        &|_| false,
+    );
+    sites.sort_unstable();
+    sites.dedup();
+    let mut resolved = Vec::new();
+    for (site, slot, class) in sites {
+        if let Some(target) = classes.model.devirtualized_target(class, slot)
+            && image.is_executable_address(target)
+        {
+            resolved.push((site, slot, class, target));
+        }
+    }
+    if resolved.is_empty() {
+        return;
+    }
+    let before_status = graph.status;
+    let only_unresolved = graph.warnings.iter().all(|warning| {
+        warning.starts_with("unresolved indirect call at ")
+            || warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX)
+    });
+    let mut all_removed = true;
+    let mut evidence = Vec::new();
+    for (site, slot, class, target) in &resolved {
+        let warning = format!("unresolved indirect call at 0x{site:x}");
+        if let Some(position) = graph.warnings.iter().position(|w| *w == warning) {
+            graph.warnings.remove(position);
+        } else {
+            all_removed = false;
+        }
+        if !graph.call_targets.contains(target) {
+            if graph.call_targets.len() < crate::store::MAX_GRAPH_CALL_TARGETS {
+                graph.call_targets.push(*target);
+            } else {
+                all_removed = false;
+            }
+        }
+        let name = &classes.model.classes[*class].name;
+        evidence.push(format!(
+            "{VIRTUAL_CALL_WARNING_PREFIX}call at 0x{site:x} to 0x{target:x}: slot {slot} of \
+             {name}'s vtable, with the same slot in every class derived from it in this image"
+        ));
+    }
+    graph.call_targets.sort_unstable();
+    graph.call_targets.dedup();
+    let remaining_unresolved = graph
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("unresolved indirect call at "));
+    if before_status == crate::analysis::AnalysisStatus::Partial
+        && only_unresolved
+        && all_removed
+        && !remaining_unresolved
+    {
+        graph.status = crate::analysis::AnalysisStatus::Complete;
+    }
+    graph.warnings.extend(evidence);
+    graph.warnings.sort();
+    graph.warnings.dedup();
+}
+
+/// One i386 guarded switch whose dispatch loads a base register constant
+/// and adds a signed 32-bit table entry to it.
+struct I386Switch {
+    compare_address: u64,
+    guard_address: u64,
+    jump_address: u64,
+    jump_size: u64,
+    /// The instruction before which the constant base registers are read.
+    fact_address: u64,
+    selector: Register,
+    /// The register added to each table entry to form a target.
+    base: Register,
+    /// The register holding the table base in the memory address.
+    table_base: Register,
+    displacement: i64,
+    upper: u32,
+    default: u64,
+}
+
+/// Recover Mach-O i386 switch tables of the two forms:
+///
+/// ```text
+/// cmp eax, N; ja default
+/// ...
+/// mov ecx, base; add ecx, [ecx + eax*4 + disp]; jmp ecx
+/// ```
+///
+/// and
+///
+/// ```text
+/// mov eax, [base + eax*4 + disp]; add eax, base; jmp eax
+/// ```
+///
+/// where `base` is a constant register value (typically the PIC base from
+/// `call $+5; pop esi`, sometimes spilled to a frame slot), each table entry
+/// is a signed 32-bit offset from that base, and the table lies in a
+/// read-only file-backed mapping.
+/// The comparison before a guard branch: `cmp reg, imm` of any GPR width,
+/// allowing straight-line instructions scheduled between them when they do
+/// not write the register.
+fn i386_compare_before(records: &[InstructionRecord]) -> Option<(Instruction, u32)> {
+    let mut factory = InstructionInfoFactory::new();
+    let mut between: Vec<Instruction> = Vec::new();
+    for record in records.iter().rev().take(8) {
+        let instruction = decode(record)?;
+        let code = instruction.code();
+        if matches!(
+            code,
+            Code::Cmp_rm8_imm8
+                | Code::Cmp_rm8_imm8_82
+                | Code::Cmp_AL_imm8
+                | Code::Cmp_rm16_imm16
+                | Code::Cmp_AX_imm16
+                | Code::Cmp_rm16_imm8
+                | Code::Cmp_rm32_imm8
+                | Code::Cmp_rm32_imm32
+                | Code::Cmp_EAX_imm32
+        ) && (matches!(instruction.op0_kind(), OpKind::Register | OpKind::Memory))
+            && (instruction.op0_kind() != OpKind::Register
+                || matches!(instruction.op0_register().size(), 1 | 2 | 4))
+        {
+            let selector = instruction.op0_register();
+            for after in &between {
+                if matches!(
+                    after.flow_control(),
+                    FlowControl::Call | FlowControl::IndirectCall
+                ) {
+                    return None;
+                }
+                if instruction.op0_kind() == OpKind::Register
+                    && writes_register(&mut factory, after, selector)
+                {
+                    return None;
+                }
+            }
+            let imm = instruction.immediate(1);
+            let upper = match code {
+                Code::Cmp_rm8_imm8
+                | Code::Cmp_rm8_imm8_82
+                | Code::Cmp_AL_imm8
+                | Code::Cmp_rm16_imm8
+                | Code::Cmp_rm32_imm8 => (imm as u32) & 0xff,
+                Code::Cmp_rm16_imm16 | Code::Cmp_AX_imm16 => (imm as u32) & 0xffff,
+                _ => imm as u32,
+            };
+            return Some((instruction, upper));
+        }
+        between.push(instruction);
+    }
+    None
+}
+
+/// Whether the dispatch's straight-line code includes the instruction: an
+/// ordinary next instruction or a position-independent `call $+5`.
+fn straight_line(instruction: &Instruction) -> bool {
+    instruction.flow_control() == FlowControl::Next
+        || (instruction.flow_control() == FlowControl::Call
+            && instruction.op0_kind() == OpKind::NearBranch32
+            && instruction.near_branch_target() == instruction.next_ip())
+}
+
+/// Whether `instruction` writes any byte of `register`.
+fn writes_register(
+    factory: &mut InstructionInfoFactory,
+    instruction: &Instruction,
+    register: Register,
+) -> bool {
+    let target = register.full_register();
+    factory
+        .info(instruction)
+        .used_registers()
+        .iter()
+        .any(|used| {
+            used.register().full_register() == target
+                && matches!(
+                    used.access(),
+                    OpAccess::Write
+                        | OpAccess::ReadWrite
+                        | OpAccess::CondWrite
+                        | OpAccess::ReadCondWrite
+                )
+        })
+}
+
+/// Whether `index` at the table load holds the guard selector, either
+/// directly (a 32-bit compare) or zero-extended by `movzx` from an 8- or
+/// 16-bit compare.
+fn same_memory(a: &Instruction, b: &Instruction) -> bool {
+    a.segment_prefix() == b.segment_prefix()
+        && a.memory_base() == b.memory_base()
+        && a.memory_index() == b.memory_index()
+        && a.memory_index_scale() == b.memory_index_scale()
+        && a.memory_displacement32() == b.memory_displacement32()
+        && a.memory_size().size() == b.memory_size().size()
+}
+
+fn i386_dispatch_index_matches(
+    factory: &mut InstructionInfoFactory,
+    guard_before: &[Option<Instruction>],
+    before: &[Option<Instruction>],
+    compare: &Instruction,
+    index: Register,
+) -> bool {
+    if index.size() != 4 || !matches!(compare.op0_kind(), OpKind::Register | OpKind::Memory) {
+        return false;
+    }
+    for instruction in before.iter().flatten() {
+        if !straight_line(instruction) {
+            return false;
+        }
+    }
+    if compare.op0_kind() == OpKind::Memory {
+        let Some(position) = before
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(position, instruction)| {
+                let instruction = instruction.as_ref()?;
+                writes_register(factory, instruction, index).then_some(position)
+            })
+        else {
+            return false;
+        };
+        let Some(load) = before[position].as_ref() else {
+            return false;
+        };
+        if load.code() != Code::Mov_r32_rm32
+            || load.op0_kind() != OpKind::Register
+            || load.op0_register().full_register() != index.full_register()
+            || load.op1_kind() != OpKind::Memory
+            || !same_memory(load, compare)
+        {
+            return false;
+        }
+        for instruction in before[..position].iter().flatten() {
+            if instruction.op0_kind() == OpKind::Memory && same_memory(instruction, compare) {
+                return false;
+            }
+            for base in [compare.memory_base(), compare.memory_index()] {
+                if base != Register::None && writes_register(factory, instruction, base) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    let selector_size = compare.op0_register().size();
+    let mut selector = compare.op0_register();
+    for _ in 0..4 {
+        let Some(position) =
+            guard_before
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(position, instruction)| {
+                    let instruction = instruction.as_ref()?;
+                    writes_register(factory, instruction, selector).then_some(position)
+                })
+        else {
+            break;
+        };
+        let Some(instruction) = guard_before[position].as_ref() else {
+            break;
+        };
+        if matches!(instruction.code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32)
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register().size() == 4
+            && instruction.op0_register().full_register() == selector.full_register()
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register().size() == 4
+        {
+            selector = instruction.op1_register();
+            continue;
+        }
+        break;
+    }
+    let mut current = index;
+    let mut cursor = before.len();
+    for _ in 0..4 {
+        if selector_size == 4
+            && current.size() == 4
+            && current.full_register() == selector.full_register()
+        {
+            return !before[..cursor]
+                .iter()
+                .flatten()
+                .any(|instruction| writes_register(factory, instruction, current));
+        }
+        let Some(position) =
+            before[..cursor]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(position, instruction)| {
+                    let instruction = instruction.as_ref()?;
+                    writes_register(factory, instruction, current).then_some(position)
+                })
+        else {
+            return false;
+        };
+        let instruction = before[position].as_ref().unwrap();
+        if selector_size == 4
+            && matches!(instruction.code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32)
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register().size() == 4
+            && instruction.op0_register().full_register() == current.full_register()
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register().size() == 4
+        {
+            current = instruction.op1_register();
+            cursor = position;
+            continue;
+        }
+        let code_ok = matches!(
+            (selector_size, instruction.code()),
+            (1, Code::Movzx_r32_rm8) | (2, Code::Movzx_r32_rm16)
+        );
+        if code_ok
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register().size() == 4
+            && instruction.op0_register().full_register() == current.full_register()
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register().size() == selector_size
+            && instruction.op1_register().full_register() == selector.full_register()
+        {
+            return !before[..position]
+                .iter()
+                .flatten()
+                .any(|instruction| writes_register(factory, instruction, selector));
+        }
+        return false;
+    }
+    false
+}
+
+pub(crate) fn infer_i386_dispatches(
+    image: &Image,
+    graph: &FunctionGraph,
+) -> Vec<crate::jump_table::Dispatch> {
+    use crate::jump_table::{Dispatch, JumpTableEntry, JumpTableEvidence};
+    const MAX_ENTRIES: u32 = 1024;
+    if image.info.format != "macho" || image.info.architecture != "i386" {
+        return Vec::new();
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let mut candidates = Vec::new();
+    for block in &graph.blocks {
+        let Some((branch_record, compare_records)) = block.instructions.as_slice().split_last()
+        else {
+            continue;
+        };
+        let Some(branch) = decode(branch_record) else {
+            continue;
+        };
+        let compare = i386_compare_before(compare_records);
+        let Some((compare, upper)) = compare else {
+            continue;
+        };
+        let guard_before: Vec<Option<Instruction>> = compare_records
+            .iter()
+            .take_while(|record| record.address != compare.ip())
+            .map(decode)
+            .collect();
+        let (dispatch_start, default_address) = match branch.code() {
+            Code::Ja_rel8_32 | Code::Ja_rel32_32 => (branch.next_ip(), branch.near_branch_target()),
+            Code::Jbe_rel8_32 | Code::Jbe_rel32_32 => {
+                let taken = branch.near_branch_target();
+                let fallthrough = branch.next_ip();
+                let default = graph
+                    .blocks
+                    .iter()
+                    .find(|block| block.start == fallthrough)
+                    .and_then(|block| {
+                        let last = block.instructions.last()?;
+                        let instruction = decode(last)?;
+                        matches!(instruction.flow_control(), FlowControl::UnconditionalBranch)
+                            .then(|| instruction.near_branch_target())
+                            .or(Some(fallthrough))
+                    })
+                    .unwrap_or(fallthrough);
+                (taken, default)
+            }
+            _ => continue,
+        };
+        let Some(dispatch_block) = graph
+            .blocks
+            .iter()
+            .find(|block| block.start == dispatch_start)
+        else {
+            continue;
+        };
+        let decoded: Vec<Option<Instruction>> =
+            dispatch_block.instructions.iter().map(decode).collect();
+        let Some(Some(jump)) = decoded.last() else {
+            continue;
+        };
+        if jump.code() != Code::Jmp_rm32
+            || jump.op0_kind() != OpKind::Register
+            || jump.op0_register().size() != 4
+        {
+            continue;
+        }
+        if decoded[..decoded.len() - 1]
+            .iter()
+            .flatten()
+            .any(|instruction| !straight_line(instruction))
+        {
+            continue;
+        }
+        let jump_register = jump.op0_register();
+        let Some(add_index) = (0..decoded.len() - 1).rev().find(|&index| {
+            decoded[index].as_ref().is_some_and(|instruction| {
+                writes_register(&mut factory, instruction, jump_register)
+            })
+        }) else {
+            continue;
+        };
+        let add = decoded[add_index].as_ref().unwrap();
+        if !matches!(add.code(), Code::Add_r32_rm32 | Code::Add_rm32_r32)
+            || add.op0_kind() != OpKind::Register
+            || add.op0_register().size() != 4
+            || add.op0_register() != jump_register
+        {
+            continue;
+        }
+        let (fact_address, base, table_base, displacement) = match add.op1_kind() {
+            OpKind::Memory => {
+                if add.memory_base() == Register::None
+                    || add.memory_index() == Register::None
+                    || add.memory_index_scale() != 4
+                    || add.memory_displ_size() != 4
+                    || add.segment_prefix() != Register::None
+                {
+                    continue;
+                }
+                if !i386_dispatch_index_matches(
+                    &mut factory,
+                    &guard_before,
+                    &decoded[..add_index],
+                    &compare,
+                    add.memory_index(),
+                ) {
+                    continue;
+                }
+                (
+                    add.ip(),
+                    add.op0_register(),
+                    add.memory_base(),
+                    i64::from(add.memory_displacement32() as i32),
+                )
+            }
+            OpKind::Register if add.op1_register().size() == 4 => {
+                let base_register = add.op1_register();
+                if base_register.full_register() == jump_register.full_register() {
+                    continue;
+                }
+                let Some(load_index) = (0..add_index).rev().find(|&index| {
+                    decoded[index].as_ref().is_some_and(|instruction| {
+                        writes_register(&mut factory, instruction, jump_register)
+                    })
+                }) else {
+                    continue;
+                };
+                let load = decoded[load_index].as_ref().unwrap();
+                if load.code() != Code::Mov_r32_rm32
+                    || load.op0_kind() != OpKind::Register
+                    || load.op0_register().size() != 4
+                    || load.op0_register() != jump_register
+                    || load.op1_kind() != OpKind::Memory
+                    || load.memory_base() == Register::None
+                    || load.memory_index() == Register::None
+                    || load.memory_index_scale() != 4
+                    || load.memory_displ_size() != 4
+                    || load.segment_prefix() != Register::None
+                {
+                    continue;
+                }
+                if decoded[load_index + 1..add_index]
+                    .iter()
+                    .flatten()
+                    .any(|instruction| writes_register(&mut factory, instruction, base_register))
+                {
+                    continue;
+                }
+                if !i386_dispatch_index_matches(
+                    &mut factory,
+                    &guard_before,
+                    &decoded[..load_index],
+                    &compare,
+                    load.memory_index(),
+                ) {
+                    continue;
+                }
+                (
+                    load.ip(),
+                    base_register,
+                    load.memory_base(),
+                    i64::from(load.memory_displacement32() as i32),
+                )
+            }
+            _ => continue,
+        };
+        if upper >= MAX_ENTRIES {
+            continue;
+        }
+        candidates.push(I386Switch {
+            compare_address: compare.ip(),
+            guard_address: branch.ip(),
+            jump_address: jump.ip(),
+            jump_size: jump.len() as u64,
+            fact_address,
+            selector: if compare.op0_kind() == OpKind::Register {
+                compare.op0_register()
+            } else {
+                Register::None
+            },
+            base,
+            table_base,
+            displacement,
+            upper,
+            default: default_address,
+        });
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let wanted: BTreeSet<u64> = candidates.iter().map(|c| c.fact_address).collect();
+    let mut facts: BTreeMap<u64, [Option<RegFact>; 8]> = BTreeMap::new();
+    let _ = walk(
+        graph,
+        &mut caller_clean_step,
+        &mut |record, _instruction, state| {
+            if wanted.contains(&record.address) {
+                facts.insert(record.address, state.values);
+            }
+        },
+        &|_| false,
+    );
+    let mut found = Vec::new();
+    for candidate in candidates {
+        let Some(values) = facts.get(&candidate.fact_address) else {
+            continue;
+        };
+        let base = index_of(candidate.base).and_then(|index| values[index]);
+        let table_base = index_of(candidate.table_base).and_then(|index| values[index]);
+        let (Some(RegFact::Constant(base)), Some(RegFact::Constant(table_base))) =
+            (base, table_base)
+        else {
+            continue;
+        };
+        let Some(table_signed) = i64::try_from(table_base)
+            .ok()
+            .and_then(|base| base.checked_add(candidate.displacement))
+        else {
+            continue;
+        };
+        let Ok(table_address) = u64::try_from(table_signed) else {
+            continue;
+        };
+        if table_address > u64::from(u32::MAX) {
+            continue;
+        }
+        let count = candidate.upper as usize + 1;
+        let table_read = image.read_static_jump_table(table_address, count * 4);
+        let Ok((table_file_offset, bytes)) = table_read else {
+            continue;
+        };
+        let table_end = table_address.saturating_add((count * 4) as u64);
+        let jump_end = candidate.jump_address.saturating_add(candidate.jump_size);
+        let protected_start = candidate.compare_address.saturating_add(1);
+        let valid = |target: u64| {
+            image.is_executable_address(target) && !(protected_start..jump_end).contains(&target)
+        };
+        if !valid(candidate.default) {
+            continue;
+        }
+        let mut entries = Vec::with_capacity(count);
+        let mut ok = true;
+        for index in 0..count {
+            let offset = index * 4;
+            let Some(row) = bytes.get(offset..offset + 4) else {
+                ok = false;
+                break;
+            };
+            let row: [u8; 4] = row.try_into().unwrap();
+            let target = u64::from((base as u32).wrapping_add(u32::from_le_bytes(row)));
+            let Some(entry_address) = table_address.checked_add(offset as u64) else {
+                ok = false;
+                break;
+            };
+            let Some(file_offset) = table_file_offset.checked_add(offset as u64) else {
+                ok = false;
+                break;
+            };
+            if !valid(target) || entry_address >= table_end {
+                ok = false;
+                break;
+            }
+            entries.push(JumpTableEntry {
+                index: index as u32,
+                entry_address,
+                file_offset,
+                bytes: format!("{:08x}", u32::from_be_bytes(row)),
+                target_address: target,
+            });
+        }
+        if !ok {
+            continue;
+        }
+        found.push(Dispatch {
+            jump_address: candidate.jump_address,
+            protected_start,
+            compare_address: candidate.compare_address,
+            evidence: JumpTableEvidence {
+                encoding: "i386_base_relative_i32".to_owned(),
+                selector: if candidate.selector == Register::None {
+                    "memory".to_owned()
+                } else {
+                    format!("{:?}", candidate.selector).to_ascii_lowercase()
+                },
+                guard_address: candidate.guard_address,
+                alternate_guard_address: None,
+                index_remap: None,
+                selector_proof: None,
+                reentry_guards: Vec::new(),
+                default_address: Some(candidate.default),
+                table_address,
+                table_file_offset,
+                target_base: (base != table_address).then_some(base),
+                entries,
+                assumptions: Vec::new(),
+            },
+        });
+    }
+    found
+}
+
+/// Darwin's platform cdecl fixes the caller-side stack and volatile-register
+/// effects of every i386 call, including a call through a computed target.
+/// The remaining unresolved indirect calls are therefore evidence rather
+/// than gaps; any other warning still keeps the graph partial.
+fn account_indirect_calls(graph: &mut FunctionGraph) {
+    if !graph
+        .warnings
+        .iter()
+        .any(|warning| warning.starts_with("unresolved indirect call at "))
+    {
+        return;
+    }
+    let before_status = graph.status;
+    let mut warnings = Vec::new();
+    let mut evidence = Vec::new();
+    for warning in graph.warnings.drain(..) {
+        if let Some(rest) = warning.strip_prefix("unresolved indirect call at ") {
+            evidence.push(format!(
+                "{INDIRECT_CALL_WARNING_PREFIX}call at {rest}: target is computed, so its \
+                 caller-clean cdecl stack and volatile-register effects are modeled; the callee \
+                 is not named by this image"
+            ));
+        } else {
+            warnings.push(warning);
+        }
+    }
+    let harmless = |warning: &str| {
+        warning.starts_with(crate::analysis::NORETURN_WARNING_PREFIX)
+            || warning.starts_with(VIRTUAL_CALL_WARNING_PREFIX)
+    };
+    if before_status == crate::analysis::AnalysisStatus::Partial
+        && warnings.iter().all(|warning| harmless(warning))
+    {
+        graph.status = crate::analysis::AnalysisStatus::Complete;
+    }
+    graph.warnings = warnings;
+    graph.warnings.extend(evidence);
+    graph.warnings.sort();
+    graph.warnings.dedup();
+}
+
 /// Attribute the import slots of a PE i386 graph's calls and jumps, and
 /// record what the code of each direct callee shows about its interface.
 /// The warnings are evidence, not gaps: they mark nothing partial.
 pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: AnalysisProfile) {
-    if graph.format != "pe" || graph.architecture != "i386" {
+    if !matches!(graph.format.as_str(), "pe" | "macho") || graph.architecture != "i386" {
         return;
+    }
+    if profile == AnalysisProfile::I386CallerCleanup && image.info.format == "macho" {
+        resolve_virtual_calls(image, graph);
+        account_indirect_calls(graph);
     }
     if let Some(imports) = pe32_imports(image) {
         attribute_import_slots(graph, imports);
@@ -741,10 +1614,17 @@ fn summarize_uncached(
             })
             .clone()
     };
+    let platform_cdecl = image.info.format == "macho";
     let mut summary = if profile == AnalysisProfile::I386Abi {
-        summarize_graph(&graph, &is_slot, &import_pops, &mut nested_of)
+        summarize_graph_with(
+            &graph,
+            &is_slot,
+            &import_pops,
+            &mut nested_of,
+            platform_cdecl,
+        )
     } else {
-        summarize_with_returns(
+        summarize_with_returns_with(
             profile,
             &graph,
             &is_slot,
@@ -767,6 +1647,7 @@ fn summarize_uncached(
                         .or_insert_with(|| noreturn_import(import))
                 })
             },
+            platform_cdecl,
         )
     };
     if summary.pops.is_err() || summary.other.is_some() {
@@ -816,6 +1697,19 @@ pub(crate) fn summarize_graph(
     import_pops: &dyn Fn(u64) -> Option<u16>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
 ) -> CalleeStack {
+    summarize_graph_with(graph, is_slot, import_pops, nested_of, false)
+}
+
+/// [`summarize_graph`] for an image whose platform ABI fixes the stack
+/// effect of every call: Darwin i386 calls are caller-clean, so an unknown
+/// callee removes nothing.
+fn summarize_graph_with(
+    graph: &FunctionGraph,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_pops: &dyn Fn(u64) -> Option<u16>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+    platform_cdecl: bool,
+) -> CalleeStack {
     let mut summary = CalleeStack::default();
     // Which nested callees take ECX or EDX, for the entry values a body
     // hands on.
@@ -846,8 +1740,15 @@ pub(crate) fn summarize_graph(
                 if let Ok(pops) = callee.pops {
                     return CallStep::Pops(i64::from(pops));
                 }
+                if platform_cdecl {
+                    return CallStep::Pops(0);
+                }
             }
-            CallStep::Unknown
+            if platform_cdecl {
+                CallStep::Pops(0)
+            } else {
+                CallStep::Unknown
+            }
         },
         &mut |record, instruction, state| {
             // Every path counts, one that never returns too: what an abort
@@ -920,6 +1821,7 @@ pub(crate) fn summarize_graph(
 /// Keep the first walk's evidence intact. In particular, replacing a
 /// nonreturning import's conventional pop with an unknown value could
 /// hide a conflicting join. Veto the retry instead, also through thunks.
+#[cfg_attr(not(test), allow(dead_code))]
 fn summarize_with_returns(
     profile: AnalysisProfile,
     graph: &FunctionGraph,
@@ -928,8 +1830,28 @@ fn summarize_with_returns(
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
     noreturn_slot: &dyn Fn(u64) -> bool,
 ) -> CalleeStack {
+    summarize_with_returns_with(
+        profile,
+        graph,
+        is_slot,
+        import_pops,
+        nested_of,
+        noreturn_slot,
+        false,
+    )
+}
+
+fn summarize_with_returns_with(
+    profile: AnalysisProfile,
+    graph: &FunctionGraph,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_pops: &dyn Fn(u64) -> Option<u16>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+    noreturn_slot: &dyn Fn(u64) -> bool,
+    platform_cdecl: bool,
+) -> CalleeStack {
     let blocked = std::cell::Cell::new(false);
-    let mut summary = summarize_graph(
+    let mut summary = summarize_graph_with(
         graph,
         is_slot,
         &|slot| {
@@ -945,6 +1867,7 @@ fn summarize_with_returns(
             }
             nested
         },
+        platform_cdecl,
     );
     summary.noreturn_import = blocked.get();
     if !summary.noreturn_import && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
@@ -1251,6 +2174,30 @@ fn is_stack_probe(bytes: &[u8]) -> bool {
 // The stack walk
 // ---------------------------------------------------------------------------
 
+/// Where an object pointer came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectOrigin {
+    /// The function's first stack argument (`this`).
+    This,
+    /// A pointer field loaded at this offset from `this`.
+    Field(i64),
+}
+
+/// What a register or a stack word holds on every path that reaches an
+/// instruction, for resolving i386 virtual calls and switch tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegFact {
+    /// A pointer to an object, with where it came from.
+    Object(ObjectOrigin),
+    /// The vtable pointer loaded from that object.
+    Vtable(ObjectOrigin),
+    /// A constant 32-bit value.
+    Constant(u64),
+}
+
+/// The most entry-relative stack words one walk remembers.
+const MAX_STACK_FACTS: usize = 512;
+
 /// The state the walk follows at one instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
@@ -1268,6 +2215,11 @@ pub(crate) struct State {
     /// The import slot each register was loaded from on every path, and
     /// the address of the load.
     slots: [Option<(u64, u64)>; 8],
+    /// The symbolic value each register holds on every path.
+    values: [Option<RegFact>; 8],
+    /// The symbolic value of each entry-relative stack word written on
+    /// every path.
+    memory: BTreeMap<i64, RegFact>,
 }
 
 impl State {
@@ -1278,6 +2230,22 @@ impl State {
             entry: 0xff,
             written_bytes: [0; 8],
             slots: [None; 8],
+            values: [None; 8],
+            memory: BTreeMap::new(),
+        }
+    }
+
+    /// Remember, or forget, the fact of one stack word.
+    fn remember(&mut self, offset: i64, value: Option<RegFact>) {
+        match value {
+            Some(value) => {
+                if self.memory.contains_key(&offset) || self.memory.len() < MAX_STACK_FACTS {
+                    self.memory.insert(offset, value);
+                }
+            }
+            None => {
+                self.memory.remove(&offset);
+            }
         }
     }
 
@@ -1288,12 +2256,22 @@ impl State {
         let same = |a: Option<i64>, b: Option<i64>| if a == b { a } else { None };
         let mut slots = [None; 8];
         let mut written_bytes = [0; 8];
+        let mut values = [None; 8];
         for index in 0..8 {
             if self.slots[index] == other.slots[index] {
                 slots[index] = self.slots[index];
             }
+            if self.values[index] == other.values[index] {
+                values[index] = self.values[index];
+            }
             written_bytes[index] = self.written_bytes[index] & other.written_bytes[index];
         }
+        let memory = self
+            .memory
+            .iter()
+            .filter(|(offset, value)| other.memory.get(offset) == Some(value))
+            .map(|(offset, value)| (*offset, *value))
+            .collect();
         (
             Self {
                 esp: same(self.esp, other.esp),
@@ -1301,6 +2279,8 @@ impl State {
                 entry: self.entry | other.entry,
                 written_bytes,
                 slots,
+                values,
+                memory,
             },
             conflict,
         )
@@ -1395,6 +2375,7 @@ fn walk(
                 state.esp = None;
                 state.ebp = None;
                 state.slots = [None; 8];
+                state.values = [None; 8];
                 last = None;
                 continue;
             };
@@ -1489,6 +2470,73 @@ fn walk(
 }
 
 /// The state after one instruction.
+/// The `[esp+N]` or `[ebp+N]` address an instruction reads, relative to
+/// the stack pointer at entry.
+fn stack_offset(state: &State, instruction: &Instruction) -> Option<i64> {
+    if instruction.memory_index() != Register::None {
+        return None;
+    }
+    let displacement = i64::from(instruction.memory_displacement32() as i32);
+    match instruction.memory_base() {
+        Register::ESP => state.esp?.checked_add(displacement),
+        Register::EBP => state.ebp?.checked_add(displacement),
+        _ => None,
+    }
+}
+
+/// The fact of a 32-bit immediate operand, or of one whose low 32 bits
+/// are an address or constant.
+fn immediate_fact(instruction: &Instruction, operand: u32) -> Option<RegFact> {
+    match instruction.op_kind(operand) {
+        OpKind::Immediate8
+        | OpKind::Immediate16
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate32
+        | OpKind::Immediate32to64 => Some(RegFact::Constant(u64::from(
+            instruction.immediate(operand) as u32,
+        ))),
+        OpKind::Immediate64 => Some(RegFact::Constant(instruction.immediate(operand))),
+        _ => None,
+    }
+}
+
+/// The fact of a `mov` source operand read as 32 bits.
+fn source_fact(instruction: &Instruction, values: &[Option<RegFact>; 8]) -> Option<RegFact> {
+    if instruction.op1_kind() == OpKind::Register && instruction.op1_register().size() == 4 {
+        return index_of(instruction.op1_register()).and_then(|source| values[source]);
+    }
+    immediate_fact(instruction, 1)
+}
+
+/// The fact of a 32-bit memory load: a stack word if its offset is known,
+/// else the vtable or field of an object pointer in the base register.
+fn load_fact(
+    state: &State,
+    instruction: &Instruction,
+    values: &[Option<RegFact>; 8],
+) -> Option<RegFact> {
+    if let Some(offset) = stack_offset(state, instruction) {
+        return state
+            .memory
+            .get(&offset)
+            .copied()
+            .or_else(|| (offset == 4).then_some(RegFact::Object(ObjectOrigin::This)));
+    }
+    if instruction.memory_index() != Register::None {
+        return None;
+    }
+    let displacement = i64::from(instruction.memory_displacement32() as i32);
+    let base = index_of(instruction.memory_base())?;
+    match values[base]? {
+        RegFact::Object(origin) if displacement == 0 => Some(RegFact::Vtable(origin)),
+        RegFact::Object(ObjectOrigin::This) if displacement > 0 => {
+            Some(RegFact::Object(ObjectOrigin::Field(displacement)))
+        }
+        _ => None,
+    }
+}
+
 fn transfer(
     factory: &mut InstructionInfoFactory,
     state: &mut State,
@@ -1527,6 +2575,9 @@ fn transfer(
     if step.is_some() {
         written |= VOLATILE;
     }
+    let values_before = state.values;
+    let esp_before = state.esp;
+    let ebp_before = state.ebp;
     state.entry &= !written;
     for index in 0..8 {
         if written & (1 << index) != 0 {
@@ -1538,6 +2589,7 @@ fn transfer(
         }
         if (written | partly) & (1 << index) != 0 {
             state.slots[index] = None;
+            state.values[index] = None;
         }
     }
     if instruction.mnemonic() == Mnemonic::Mov
@@ -1550,11 +2602,56 @@ fn transfer(
     {
         state.slots[index] = Some((slot, address));
     }
-
+    match instruction.mnemonic() {
+        Mnemonic::Mov => {
+            if instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().size() == 4
+                && let Some(destination) = index_of(instruction.op0_register())
+            {
+                let value = if instruction.op1_kind() == OpKind::Memory {
+                    if instruction.memory_size().size() == 4 {
+                        load_fact(state, instruction, &values_before)
+                    } else {
+                        None
+                    }
+                } else {
+                    source_fact(instruction, &values_before)
+                };
+                state.values[destination] = value;
+            } else if instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_size().size() == 4
+                && let Some(offset) = stack_offset(state, instruction)
+            {
+                state.remember(offset, source_fact(instruction, &values_before));
+            }
+        }
+        Mnemonic::Pop => {
+            if instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().size() == 4
+                && let Some(destination) = index_of(instruction.op0_register())
+            {
+                let value = esp_before.and_then(|esp| state.memory.get(&esp).copied());
+                state.values[destination] = value;
+            }
+        }
+        Mnemonic::Push => {
+            if let Some(esp) = esp_before {
+                let value = if instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register().size() == 4
+                {
+                    index_of(instruction.op0_register()).and_then(|source| values_before[source])
+                } else {
+                    immediate_fact(instruction, 0)
+                };
+                state.remember(esp - 4, value);
+            }
+        }
+        _ => {}
+    }
     // The stack and frame pointers.
-    let esp_before = state.esp;
-    let ebp_before = state.ebp;
     if let Some(step) = step {
+        let call_next = instruction.op0_kind() == OpKind::NearBranch32
+            && instruction.near_branch_target() == instruction.next_ip();
         state.esp = match step {
             CallStep::Pops(pops) => esp_before.map(|esp| esp + pops),
             CallStep::Frame { esp, ebp } => {
@@ -1563,6 +2660,14 @@ fn transfer(
             }
             CallStep::Unknown => None,
         };
+        if call_next && let Some(esp) = state.esp {
+            state.remember(
+                esp,
+                Some(RegFact::Constant(
+                    instruction.next_ip() & u64::from(u32::MAX),
+                )),
+            );
+        }
         return;
     }
     match instruction.mnemonic() {
@@ -1766,9 +2871,10 @@ pub(crate) fn model_calls(
     blocks: &mut [IrBlock],
     schema_version: u32,
 ) -> usize {
-    if graph.format != "pe" || graph.blocks.len() != blocks.len() {
+    if !matches!(graph.format.as_str(), "pe" | "macho") || graph.blocks.len() != blocks.len() {
         return 0;
     }
+    let platform_cdecl = graph.format == "macho";
     let callees = callee_summaries(graph);
     let mut decisions: HashMap<u64, Result<Decision, String>> = HashMap::new();
     // The constants the pushes right before each call left at the call's
@@ -1816,7 +2922,8 @@ pub(crate) fn model_calls(
             };
             let decision = match straight {
                 Some((entry, code)) if returns => Ok(Decision::Inline(entry, code)),
-                _ => decide(target, record, &callees, cleanup, returns).map(Decision::Call),
+                _ => decide(target, record, &callees, cleanup, returns, platform_cdecl)
+                    .map(Decision::Call),
             };
             if matches!(decision, Ok(Decision::Inline(..))) {
                 pushed.insert(record.address, pushes_before(block, index));
@@ -1898,7 +3005,15 @@ pub(crate) fn model_calls(
             instruction.effects = match (decision, failure) {
                 (Ok(_), Some(failure)) => vec![Effect::Call { target }, unmodeled(failure)],
                 (Err(reason), _) => vec![Effect::Call { target }, unmodeled(reason.clone())],
-                (Ok(Decision::Call(call)), None) => modeled(target, *call),
+                (Ok(Decision::Call(call)), None) => {
+                    if platform_cdecl {
+                        // Darwin's ABI fixes the stack effect of every call;
+                        // only the argument count stays inferred.
+                        instruction.status = LiftStatus::Exact;
+                        exact += 1;
+                    }
+                    modeled(target, *call)
+                }
                 (Ok(Decision::Inline(entry, _)), None) => {
                     match composed.get(&instruction.address) {
                         Some(Ok(effects)) => {
@@ -2117,8 +3232,53 @@ fn decide(
     callees: &HashMap<u64, CalleeStack>,
     cleanup: Option<u16>,
     returns: bool,
+    platform_cdecl: bool,
 ) -> Result<I386Call, String> {
     let words = |bytes: u16| u8::try_from(bytes / 4).ok();
+    if platform_cdecl {
+        // Darwin's i386 ABI is caller-clean: every callee returns with a
+        // plain `ret`. The callee's stack reads still fix the argument
+        // count where its body was summarized.
+        let callee = match target {
+            ControlTarget::Direct { address } => callees.get(address),
+            _ => None,
+        };
+        let (pops, stack_words, basis) = match callee {
+            Some(callee) if !callee.probe => {
+                let pops = callee.pops.as_ref().copied().unwrap_or(0);
+                let words_from_callee = if pops > 0 {
+                    words(pops)
+                } else if !callee.escapes {
+                    words(callee.stack_read.div_ceil(4) * 4)
+                } else {
+                    None
+                };
+                (
+                    pops,
+                    words_from_callee,
+                    if matches!(callee.pops, Ok(_)) {
+                        I386Basis::CalleeCode
+                    } else {
+                        I386Basis::PlatformAbi
+                    },
+                )
+            }
+            // An indirect call has no callee to fix its argument count:
+            // Darwin's caller cleanup also removes alignment padding, so
+            // it is no count either. Its stored words stay heuristic.
+            _ => (0, None, I386Basis::PlatformAbi),
+        };
+        return Ok(I386Call {
+            kind: if pops > 0 {
+                I386Kind::Stdcall
+            } else {
+                I386Kind::Cdecl
+            },
+            callee_pops: pops,
+            stack_words,
+            basis,
+        });
+    }
     // An import, from its name or prototype.
     if let Some(import) = &record.pe_import {
         let evidence = import_evidence(&import.target)?;
@@ -2361,6 +3521,17 @@ pub(crate) fn own_convention(ir: &crate::ir::FunctionIr) -> CallConvention {
         callee_pops: pops,
         stack_words: None,
         basis,
+    })
+}
+
+/// The convention every Darwin i386 function and call uses: arguments on
+/// the stack, removed by the caller (`__cdecl`).
+pub(crate) fn platform_convention() -> CallConvention {
+    CallConvention::I386(I386Call {
+        kind: I386Kind::Cdecl,
+        callee_pops: 0,
+        stack_words: None,
+        basis: I386Basis::PlatformAbi,
     })
 }
 

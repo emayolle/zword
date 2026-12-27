@@ -229,6 +229,12 @@ const COFF_X64_OBJECT_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image
 /// image with early stack-failure slots keeps its own profile; v70 plans
 /// keep their keys, ids and text.
 const MACHO_X64_DISPATCH_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v206");
+/// From v207: new sweeps of i386 Mach-O images (v70 before). Graphs are
+/// made under `AnalysisProfile::I386CallerCleanup` with IR schema 49
+/// (`I386_ABI_IR_SCHEMA_VERSION`): indirect calls lift, and 32-bit calls
+/// are modeled under Darwin's caller-clean cdecl ABI
+/// (`x86_32_abi::platform_convention`). v70 plans keep their keys and text.
+const MACHO_I386_SWEEP_PROFILE: &str = concat!(identity_version!(), "+image-sweep-v207");
 
 /// The sweep profile whose `profile()` key each of v204 to v206 starts
 /// from, under its own name.
@@ -929,6 +935,7 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
             | COFF_X64_OBJECT_SWEEP_PROFILE
             | MACHO_X64_DISPATCH_SWEEP_PROFILE
+            | MACHO_I386_SWEEP_PROFILE
             | MACHO_VIEW_SWEEP_PROFILE
             | MACHO_SLICE_SWEEP_PROFILE
             | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
@@ -1269,6 +1276,7 @@ impl Manifest {
                     | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
                     | COFF_X64_OBJECT_SWEEP_PROFILE
                     | MACHO_X64_DISPATCH_SWEEP_PROFILE
+                    | MACHO_I386_SWEEP_PROFILE
                     | MACHO_VIEW_SWEEP_PROFILE
                     | MACHO_SLICE_SWEEP_PROFILE
                     | RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE
@@ -4144,6 +4152,7 @@ fn intel_keys(key: &ProfileKey) -> (Option<ProfileKey>, Option<ProfileKey>) {
             | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
             | PE_I386_RET_SWEEP_PROFILE
             | PE_I386_CALLER_CLEANUP_SWEEP_PROFILE
+            | MACHO_I386_SWEEP_PROFILE
             | ELF_X64_SIGNED_DISPATCH_SWEEP_PROFILE
             | ELF_X64_UNGUARDED_TABLES_SWEEP_PROFILE
             | ELF_X64_SHIFTED_DISPATCH_SWEEP_PROFILE
@@ -4158,6 +4167,7 @@ fn intel_keys(key: &ProfileKey) -> (Option<ProfileKey>, Option<ProfileKey>) {
                 | PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
                 | PE_I386_RET_SWEEP_PROFILE
                 | PE_I386_CALLER_CLEANUP_SWEEP_PROFILE
+                | MACHO_I386_SWEEP_PROFILE
         ))
     .then(|| stack_store_newest_key(key.clone()));
     (leavew, stack_stores)
@@ -4676,7 +4686,9 @@ fn profile(name: &str) -> ProfileKey {
             crate::ir::X86_PACKED_CONVERT_IR_SCHEMA_VERSION
         }
         PE_AARCH64_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
-        PE_I386_ABI_SWEEP_PROFILE => crate::ir::I386_ABI_IR_SCHEMA_VERSION,
+        PE_I386_ABI_SWEEP_PROFILE | MACHO_I386_SWEEP_PROFILE => {
+            crate::ir::I386_ABI_IR_SCHEMA_VERSION
+        }
         PE_I386_IMPORT_THUNKS_SWEEP_PROFILE
         | PE_I386_RET_SWEEP_PROFILE
         | PE_I386_CALLER_CLEANUP_SWEEP_PROFILE => crate::ir::AARCH64_PE_GAPS_IR_SCHEMA_VERSION,
@@ -4812,7 +4824,7 @@ fn profile(name: &str) -> ProfileKey {
         PE_AARCH64_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::aarch64_pe_gaps())
         }
-        PE_I386_ABI_SWEEP_PROFILE => {
+        PE_I386_ABI_SWEEP_PROFILE | MACHO_I386_SWEEP_PROFILE => {
             semantic_profiles::with_readable(semantic_profiles::i386_abi())
         }
         // The row-84 dispatcher: its readable twin keeps row 79 for a
@@ -5413,6 +5425,7 @@ fn prepare_sweep_without_snapshot(
     }
     let find = |base| detached_profile_id(root, binary_id, limits, base, &definitions);
     for base in [
+        profile(MACHO_I386_SWEEP_PROFILE),
         profile(MACHO_SLICE_SWEEP_PROFILE),
         profile(MACHO_VIEW_SWEEP_PROFILE),
         profile(MACHO_ARM64E_X1_FLOAT_CHECKS_SWEEP_PROFILE),
@@ -5542,6 +5555,7 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
         profile(COFF_X64_OBJECT_SWEEP_PROFILE),
         profile(MACHO_X64_DISPATCH_SWEEP_PROFILE),
+        profile(MACHO_I386_SWEEP_PROFILE),
         profile(RAW_ARM32_INDIRECT_SWEEP_PROFILE),
         profile(RAW_ARM32_TABLES_SWEEP_PROFILE),
         profile(RAW_ARM32_LITERAL_POOL_SWEEP_PROFILE),
@@ -5791,7 +5805,7 @@ fn verify_fileset_decoder(image: &Image, binary_id: &str, fileset_x1: bool) -> R
 }
 
 fn macho_view_profile(cpu_type: u32, subtype: u32, slice: bool) -> ViewProfile {
-    use object::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64, CpuType};
+    use object::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86, CPU_TYPE_X86_64, CpuType};
     match CpuType(cpu_type) {
         CPU_TYPE_ARM64 => {
             let x1 = crate::image::is_arm64e_x1_subtype(cpu_type, subtype);
@@ -5806,6 +5820,7 @@ fn macho_view_profile(cpu_type: u32, subtype: u32, slice: bool) -> ViewProfile {
         }
         CPU_TYPE_X86_64 if !slice => (MACHO_VIEW_SWEEP_PROFILE, SnapshotCpu::X64),
         CPU_TYPE_X86_64 => (MACHO_SLICE_SWEEP_PROFILE, SnapshotCpu::X64),
+        CPU_TYPE_X86 => (MACHO_I386_SWEEP_PROFILE, SnapshotCpu::I386),
         _ => (MACHO_SLICE_SWEEP_PROFILE, SnapshotCpu::Other),
     }
 }
@@ -6027,7 +6042,7 @@ fn snapshot_sweep_profile_for_id(
     path: &Path,
     binary_id: &str,
 ) -> Result<(&'static str, bool, SnapshotCpu)> {
-    use object::macho::{CPU_TYPE_X86_64, MH_EXECUTE, MH_MAGIC_64};
+    use object::macho::{CPU_TYPE_X86, CPU_TYPE_X86_64, MH_EXECUTE, MH_MAGIC, MH_MAGIC_64};
     let ordinary = |name| Ok((name, false, SnapshotCpu::Other));
     let x86 = |name| {
         let mode = if matches!(
@@ -6098,6 +6113,11 @@ fn snapshot_sweep_profile_for_id(
             ));
         }
         return ordinary(newest_macho_profile(x1));
+    }
+    // Thin i386 Mach-O plans v207: its graphs lift and model 32-bit calls
+    // under Darwin's caller-clean ABI.
+    if header[..4] == MH_MAGIC.to_le_bytes() && header[4..8] == CPU_TYPE_X86.0.to_le_bytes() {
+        return Ok((MACHO_I386_SWEEP_PROFILE, false, SnapshotCpu::I386));
     }
     // Resolve the parent by digest, just as ImageSource does. A missing
     // dependency must not cause a refusal under a guessed profile.
@@ -7567,6 +7587,7 @@ impl SweepRunner {
             || manifest.profile.as_ref() == Some(&profile(PE_I386_IMPORT_THUNKS_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_I386_RET_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE))
+            || manifest.profile.as_ref() == Some(&profile(MACHO_I386_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_CATCH_CONTINUATION_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_AARCH64_SWEEP_PROFILE))
             || manifest.profile.as_ref() == Some(&profile(PE_X64_PACKED_CONVERT_SWEEP_PROFILE))
@@ -7964,7 +7985,9 @@ impl SweepRunner {
                 AnalysisProfile::I386Abi
             }
             Some(PE_I386_RET_SWEEP_PROFILE) => AnalysisProfile::I386Returns,
-            Some(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE) => AnalysisProfile::I386CallerCleanup,
+            Some(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE | MACHO_I386_SWEEP_PROFILE) => {
+                AnalysisProfile::I386CallerCleanup
+            }
             Some(LEGACY_V53_SWEEP_PROFILE) => AnalysisProfile::PreMipsO32,
             Some(
                 SWEEP_PROFILE
@@ -11399,6 +11422,7 @@ user-definitions
             super::PE_I386_IMPORT_THUNKS_SWEEP_PROFILE,
             super::PE_I386_RET_SWEEP_PROFILE,
             super::PE_I386_CALLER_CLEANUP_SWEEP_PROFILE,
+            super::MACHO_I386_SWEEP_PROFILE,
             super::PE_X64_GUARD_DISPATCH_SWEEP_PROFILE,
             super::PE_X64_RESOURCE_CALLS_SWEEP_PROFILE,
             super::PE_X64_UNWIND_IN_CODE_SWEEP_PROFILE,

@@ -127,7 +127,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 16] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 18] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -139,6 +139,8 @@ const ACCOUNTED_GRAPH_WARNINGS: [&str; 16] = [
     crate::callee_effects::CALLEE_WRITES_WARNING_PREFIX,
     crate::callee_effects::CALLEE_OVERWRITES_PRESERVED_WARNING_PREFIX,
     crate::x86_32_abi::CALLEE_STACK_WARNING_PREFIX,
+    crate::x86_32_abi::VIRTUAL_CALL_WARNING_PREFIX,
+    crate::x86_32_abi::INDIRECT_CALL_WARNING_PREFIX,
     crate::analysis::PLT_EXPORT_WARNING_PREFIX,
     // Transfers resolved from the image's own encodings and fixups.
     crate::analysis::REGISTER_BRANCH_WARNING_PREFIX,
@@ -1634,6 +1636,7 @@ pub(crate) fn build_options(profile: &SemanticProfile) -> BuildOptions {
         call_results: profile.passes.contains(PassSet::CALLS),
         aarch64_ccmp_flags: profile.has_readable_structure(),
         arm32_svc_registers: profile.has_svc_registers(),
+        x86_float_lanes: profile::base_profile_id(profile.id) == profile::I386_ABI_PROFILE,
         ..BuildOptions::default()
     }
 }
@@ -2172,6 +2175,8 @@ fn native_forked(
                     stats,
                     pending,
                     profile.has_float_slices(),
+                    calls::function_convention(&ir, side.as_ref()),
+                    profile.has_frame_index_aliases(),
                 )
             });
             // Bit 101: a jump in a block simplification proved never to
@@ -2205,6 +2210,14 @@ fn native_forked(
                 {
                     super::float_calls::restore_popped_returns(&ir, &mut function, convention);
                 }
+                let i386_stack_args = if side
+                    .as_ref()
+                    .is_some_and(|side| side.format == "macho" && side.architecture == "i386")
+                {
+                    calls::materialize_i386_stack_arguments(&mut function)
+                } else {
+                    std::collections::BTreeMap::new()
+                };
                 // The arena still has the room construction and rewriting
                 // needed; most of those values are gone, and nothing from
                 // here on adds one.
@@ -2213,6 +2226,7 @@ fn native_forked(
                     &function,
                     callees,
                     &objc_arc_calls,
+                    &i386_stack_args,
                     profile.has_explicit_call_arguments(),
                     profile.has_objc_arc_contracts(),
                     profile.carries_registers_through_loads(),

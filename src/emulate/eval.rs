@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
-    PackedBinaryOp, RegisterName, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, register_root_bits,
+    PackedBinaryOp, PackedPackOp, RegisterName, RegisterSlice, SelectCondition, Value,
+    X86BitCountOp, X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp,
+    register_root_bits,
 };
 
 use super::memory::{Access, Memory, MemoryError};
@@ -487,10 +488,27 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::CountLeadingZeros { bits, .. }
             | Value::RepeatLane { bits, .. }
             | Value::PackedShiftLeft { bits, .. }
+            | Value::PackedShift { bits, .. }
             | Value::Binary { bits, .. }
             | Value::PackedBinary { bits, .. }
+            | Value::PackedPack { bits, .. }
+            | Value::PackedFloat { bits, .. }
             | Value::Select { bits, .. } => *bits,
             Value::MultiplyHigh { .. } => 64,
+            Value::X86FloatConvert { to_bits, .. } => *to_bits,
+            Value::X87Float {
+                op,
+                bits,
+                integer_bits,
+                ..
+            } => {
+                if op.to_integer() {
+                    integer_bits
+                        .ok_or_else(|| Stop::Unmodeled("x87 integer conversion width".to_owned()))?
+                } else {
+                    *bits
+                }
+            }
             Value::Aarch64Intrinsic { op, .. } => op.result_bits(),
             other => {
                 return Err(Stop::Unmodeled(format!(
@@ -525,6 +543,86 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                     (inner | !mask(width)) & mask(*bits)
                 } else {
                     inner
+                }
+            }
+            Value::X86FloatConvert {
+                value,
+                from_bits,
+                to_bits,
+            } => {
+                let inner = self.value(value)?;
+                match (*from_bits, *to_bits) {
+                    (32, 64) => u128::from(f64::from(f32::from_bits(inner as u32)).to_bits()),
+                    (64, 32) => u128::from((f64::from_bits(inner as u64) as f32).to_bits()),
+                    _ => {
+                        return Err(Stop::Unmodeled("x86 float conversion width".to_owned()));
+                    }
+                }
+            }
+            Value::X87Float {
+                op,
+                bits,
+                integer_bits,
+                left,
+                source,
+            } => {
+                use crate::ir::X86FloatOp::{
+                    Add, Divide, FromSigned, Multiply, Subtract, ToSigned, ToSignedTruncate,
+                };
+                let source = self.value(source)?;
+                match op {
+                    FromSigned => {
+                        let width = integer_bits.ok_or_else(|| {
+                            Stop::Unmodeled("x87 integer conversion width".to_owned())
+                        })?;
+                        if *bits != 64 {
+                            return Err(Stop::Unmodeled("x87 integer conversion".to_owned()));
+                        }
+                        let integer = signed(source, width);
+                        u128::from((integer as f64).to_bits())
+                    }
+                    ToSigned | ToSignedTruncate => {
+                        let width = integer_bits.ok_or_else(|| {
+                            Stop::Unmodeled("x87 integer conversion width".to_owned())
+                        })?;
+                        if *bits != 64 {
+                            return Err(Stop::Unmodeled("x87 integer conversion".to_owned()));
+                        }
+                        let value = f64::from_bits(source as u64);
+                        let rounded = if *op == ToSigned {
+                            value.round_ties_even()
+                        } else {
+                            value.trunc()
+                        };
+                        let limit = 2f64.powi(i32::from(width) - 1);
+                        if rounded.is_nan() || rounded >= limit || rounded < -limit {
+                            1u128 << (width - 1)
+                        } else {
+                            (rounded as i128) as u128 & mask(width)
+                        }
+                    }
+                    Add | Subtract | Multiply | Divide => {
+                        let left = left
+                            .as_ref()
+                            .ok_or_else(|| Stop::Unmodeled("x87 binary operand".to_owned()))?;
+                        if *bits != 64 || integer_bits.is_some() {
+                            return Err(Stop::Unmodeled("x87 binary width".to_owned()));
+                        }
+                        let left = self.value(left)?;
+                        let a = f64::from_bits(left as u64);
+                        let b = f64::from_bits(source as u64);
+                        let value = match op {
+                            Add => a + b,
+                            Subtract => a - b,
+                            Multiply => a * b,
+                            Divide => a / b,
+                            _ => unreachable!(),
+                        };
+                        u128::from(value.to_bits())
+                    }
+                    _ => {
+                        return Err(Stop::Unmodeled("x87 floating-point operation".to_owned()));
+                    }
                 }
             }
             Value::ByteSwap {
@@ -610,6 +708,17 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 }
                 out
             }
+            Value::PackedShift {
+                op,
+                value,
+                count,
+                bits,
+                lane_bits,
+            } => {
+                let inner = self.value(value)?;
+                let count = self.value(count)?;
+                packed_shift(*op, inner, count, *bits, *lane_bits)?
+            }
             Value::Binary {
                 op,
                 left,
@@ -630,6 +739,29 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let left = self.value(left)?;
                 let right = self.value(right)?;
                 packed(*op, left, right, *bits, *lane_bits)?
+            }
+            Value::PackedPack {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                let left = self.value(left)?;
+                let right = self.value(right)?;
+                packed_pack(*op, left, right, *bits, *lane_bits)?
+            }
+            Value::PackedFloat {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                let left = self.value(left)?;
+                let right = self.value(right)?;
+                crate::ir::packed_float_eval(*op, left, right, *bits, *lane_bits)
+                    .ok_or_else(|| Stop::Unmodeled("packed float width".to_owned()))?
             }
             Value::Select {
                 condition,
@@ -2588,9 +2720,100 @@ fn packed(op: PackedBinaryOp, left: u128, right: u128, bits: u16, lane: u16) -> 
                     0
                 }
             }
+            PackedBinaryOp::CompareGreaterSigned => {
+                if signed(a, lane) > signed(b, lane) {
+                    mask(lane)
+                } else {
+                    0
+                }
+            }
+            PackedBinaryOp::MultiplyUnsignedDoubleWord => (a & 0xffff_ffff) * (b & 0xffff_ffff),
+            PackedBinaryOp::MultiplyHighUnsigned => (a * b) >> lane,
+            PackedBinaryOp::MultiplyHighSigned => {
+                ((signed(a, lane) * signed(b, lane)) >> lane) as u128
+            }
             PackedBinaryOp::AddPairs => unreachable!("handled above"),
         } & mask(lane);
         out |= value << (index * lane);
+    }
+    Ok(out)
+}
+
+fn packed_pack(
+    op: PackedPackOp,
+    left: u128,
+    right: u128,
+    bits: u16,
+    lane: u16,
+) -> Result<u128, Stop> {
+    if !op.supports_widths(bits, lane) {
+        return Err(Stop::Unmodeled("packed pack width".to_owned()));
+    }
+    let lanes = bits / lane;
+    let source_lane = lane * 2;
+    let source_mask = mask(source_lane);
+    let half = lanes / 2;
+    let signed_min = -(1i128 << (lane - 1));
+    let signed_max = (1i128 << (lane - 1)) - 1;
+    let unsigned_max = (1i128 << lane) - 1;
+    let mut out = 0u128;
+    for index in 0..lanes {
+        let (source, position) = if index < half {
+            (left, index)
+        } else {
+            (right, index - half)
+        };
+        let raw = (source >> (position * source_lane)) & source_mask;
+        let signed_value = signed(raw, source_lane);
+        let clamped = match op {
+            PackedPackOp::UnsignedSaturate => signed_value.clamp(0, unsigned_max),
+            PackedPackOp::SignedSaturate => signed_value.clamp(signed_min, signed_max),
+        };
+        out |= (clamped as u128 & mask(lane)) << (index * lane);
+    }
+    Ok(out)
+}
+
+fn packed_shift(
+    op: BinaryOp,
+    inner: u128,
+    count: u128,
+    bits: u16,
+    lane: u16,
+) -> Result<u128, Stop> {
+    if !crate::ir::packed_shift_supports_widths(op, bits, lane) {
+        return Err(Stop::Unmodeled("packed shift width".to_owned()));
+    }
+    let lane_mask = mask(lane);
+    let mut out = 0u128;
+    for index in 0..(bits / lane) {
+        let value = (inner >> (index * lane)) & lane_mask;
+        let shifted = match op {
+            BinaryOp::ShiftLeft => {
+                if count >= u128::from(lane) {
+                    0
+                } else {
+                    (value << count) & lane_mask
+                }
+            }
+            BinaryOp::ShiftRight => {
+                if count >= u128::from(lane) {
+                    0
+                } else {
+                    value >> count
+                }
+            }
+            BinaryOp::ShiftArithmeticRight => {
+                let effective = if count >= u128::from(lane) {
+                    lane - 1
+                } else {
+                    count as u16
+                };
+                ((signed(value, lane) >> effective) as u128) & lane_mask
+            }
+            _ => return Err(Stop::Unmodeled("packed shift operator".to_owned())),
+        };
+        out |= shifted << (index * lane);
     }
     Ok(out)
 }
@@ -2603,15 +2826,20 @@ fn value_name(value: &Value) -> &'static str {
         Value::Address { .. } => "address",
         Value::Extend { .. } => "extend",
         Value::ByteSwap { .. } => "byte_swap",
+        Value::X86FloatConvert { .. } => "x86_float_convert",
+        Value::X87Float { .. } => "x87_float",
         Value::CountLeadingZeros { .. } => "count_leading_zeros",
         Value::MultiplyHigh { .. } => "multiply_high",
         Value::MipsDivide { .. } => "mips_divide",
         Value::RepeatLane { .. } => "repeat_lane",
         Value::PackedShiftLeft { .. } => "packed_shift_left",
+        Value::PackedShift { .. } => "packed_shift",
         Value::Arm32Add8Ge { .. } => "arm32_add8_ge",
         Value::Arm32Select8 { .. } => "arm32_select8",
         Value::Binary { .. } => "binary",
         Value::PackedBinary { .. } => "packed_binary",
+        Value::PackedPack { .. } => "packed_pack",
+        Value::PackedFloat { .. } => "packed_float",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
         Value::Select { .. } => "select",

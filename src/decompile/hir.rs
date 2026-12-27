@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::BoundaryConfidence;
 use crate::ir::{
     Aarch64AesOp, Aarch64IntrinsicOp, BinaryOp, CallConvention, Effect, FlagRule, LiftStatus,
-    PackedBinaryOp,
+    PackedBinaryOp, PackedFloatOp, PackedPackOp, X86FloatOp,
 };
 use crate::pe_import_calls::PeImportTransfer;
 use crate::ssa::Variable;
@@ -406,6 +406,9 @@ pub enum FloatPred {
 pub enum ValueOp {
     /// `Value::ByteSwap`: argument is the operand.
     ByteSwap { lane_bits: u16 },
+    /// `Value::X86FloatConvert`: convert the argument's float bit pattern
+    /// between binary32 and binary64.
+    X86FloatConvert { from_bits: u16, to_bits: u16 },
     /// `Value::CountLeadingZeros`.
     CountLeadingZeros,
     /// `Value::MultiplyHigh` of two 64-bit operands.
@@ -417,16 +420,34 @@ pub enum ValueOp {
     RepeatLane { lane_bits: u16 },
     /// `Value::PackedShiftLeft`.
     PackedShiftLeft { lane_bits: u16, amount: u8 },
+    /// `Value::PackedShift`: arguments are the packed value and the shift count.
+    PackedShift { op: BinaryOp, lane_bits: u16 },
     /// `Value::Arm32Add8Ge`: arguments are left and right.
     Arm32Add8Ge,
     /// `Value::Arm32Select8`: arguments are left, right and GE.
     Arm32Select8,
     /// `Value::PackedBinary`.
     PackedBinary { op: PackedBinaryOp, lane_bits: u16 },
+    /// `Value::PackedPack`: arguments are left and right, narrowed to lanes
+    /// twice as narrow as the sources'.
+    PackedPack { op: PackedPackOp, lane_bits: u16 },
+    /// `Value::PackedFloat`: arguments are left and right packed operands.
+    PackedFloat { op: PackedFloatOp, lane_bits: u16 },
     /// Exactly 128 bits. Arguments are the old state and any round key.
     Aarch64Aes { op: Aarch64AesOp },
     /// `Value::Aarch64Intrinsic`: arguments are the operands in order.
     Aarch64Intrinsic { op: Aarch64IntrinsicOp },
+    /// Low-lane scalar SSE operation: one source operand for conversions and
+    /// square root, the old low lane then the source for arithmetic.
+    X86FloatLane {
+        op: X86FloatOp,
+        bits: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integer_bits: Option<u16>,
+    },
+    /// COMISS/COMISD/UCOMISS/UCOMISD: the x86 flags value the low-lane
+    /// comparison sets. Arguments are the old low lane and the source.
+    X86FloatCompare { op: X86FloatOp, bits: u16 },
     /// `Value::ReadMemoryLanes`: arguments are the memory state and address.
     LoadLanes { lane_bits: u16 },
     /// An `Effect::Arm32Float` other than `TransferFlags` (IR schema 61):

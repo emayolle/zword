@@ -13,7 +13,7 @@ use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 use super::{
     BinaryOp, Effect, Location, RegisterSlice, Value, binary, effective_address_with_absolute,
-    read, register_slice, zero_extends,
+    read, register_slice_for, zero_extends,
 };
 
 const XMM_BITS: u16 = 128;
@@ -183,7 +183,7 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
             let lane = immediate(instruction, 2)? % lanes;
             let value = match instruction.op1_kind() {
                 OpKind::Register => {
-                    let slice = register_slice(instruction.op1_register())?;
+                    let slice = register_slice_for(instruction, instruction.op1_register())?;
                     read(Location::Register {
                         slice: RegisterSlice {
                             bits: u8::try_from(lane_bits).ok()?,
@@ -219,7 +219,7 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
                 // A general-purpose destination receives the lane
                 // zero-extended to the register's width.
                 OpKind::Register => {
-                    let slice = register_slice(instruction.op0_register())?;
+                    let slice = register_slice_for(instruction, instruction.op0_register())?;
                     let destination = Location::Register { slice };
                     let bits = u16::from(match &destination {
                         Location::Register { slice } => slice.bits,
@@ -257,7 +257,7 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
                 _ => 64,
             };
             let source = xmm_register(instruction, 1)?;
-            let slice = register_slice(instruction.op0_register())?;
+            let slice = register_slice_for(instruction, instruction.op0_register())?;
             let destination = Location::Register { slice };
             let bits = match &destination {
                 Location::Register { slice } => u16::from(slice.bits),

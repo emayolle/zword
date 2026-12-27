@@ -260,6 +260,9 @@ struct FunctionEvidence {
     pe_hybrid: OnceLock<Result<Option<pe_hybrid::PeHybrid>, String>>,
     /// A selected slice has its own bounds and cannot use the full-image cache.
     macho_slice_fixups: OnceLock<Option<Arc<crate::macho_fixups::FixupTable>>>,
+    /// The C++ class model built from an image's RTTI alone, for graph
+    /// analysis of Mach-O i386 code.
+    analysis_classes: OnceLock<Option<Arc<crate::classes::AnalysisClasses>>>,
     /// Untyped and current compact-unwind indexes preserve historical row
     /// budgets; each is read under both row orders
     /// (`macho_unwind::RowOrder`), at `typed + 2 * libunwind`.
@@ -1448,6 +1451,12 @@ impl Image {
                 let header = thin.macho_header();
                 (header.cputype(endian), header.cpusubtype(endian))
             }
+            object::File::MachO32(thin) if is_macho_i386(thin) => {
+                let endian = thin.endian();
+                let header = thin.macho_header();
+                validate_macho_layout(thin, slice.size)?;
+                (header.cputype(endian), header.cpusubtype(endian))
+            }
             object::File::MachO32(_) => {
                 bail!("unsupported selected Mach-O slice architecture or byte order")
             }
@@ -2192,13 +2201,28 @@ impl Image {
                 .filter(|name| crate::analysis::is_noreturn_name(name, false));
         }
         if self.info.format == "macho" {
-            // Mach-O C symbols carry a leading underscore.
-            return self
+            // Mach-O C symbols carry a leading underscore. A 64-bit image's
+            // import slots name the binding; a 32-bit one reads it from the
+            // loader fixup table, since its import slot walk covers only
+            // 64-bit headers.
+            let name = self
                 .import_slots()
                 .get(&slot)
                 .and_then(|import| import.name.as_ref())
                 .map(|(name, _)| name.strip_prefix('_').unwrap_or(name).to_owned())
-                .filter(|name| crate::analysis::is_noreturn_name(name, false));
+                .or_else(|| {
+                    if self.info.architecture != "i386" {
+                        return None;
+                    }
+                    let table = self.macho_fixups()?;
+                    let fixup = table.at(slot)?;
+                    let crate::macho_fixups::FixupTarget::Bind { import, .. } = fixup.target else {
+                        return None;
+                    };
+                    let name = table.import(import)?.name.as_deref()?;
+                    Some(name.strip_prefix('_').unwrap_or(name).to_owned())
+                });
+            return name.filter(|name| crate::analysis::is_noreturn_name(name, false));
         }
         self.noreturn_names().slots.get(&slot).cloned()
     }
@@ -5281,6 +5305,15 @@ impl Image {
                 &self.info.segments,
                 limit,
             ),
+            object::File::MachO32(file) if self.info.architecture == "i386" => {
+                macho_function_starts(
+                    file.macho_load_commands()?,
+                    file.endian(),
+                    file.data(),
+                    &self.info.segments,
+                    limit,
+                )
+            }
             object::File::Pe64(file) => {
                 if matches!(
                     read,
@@ -6270,6 +6303,29 @@ impl Image {
         if !(1..=MAX_STATIC_TABLE_BYTES).contains(&len) {
             bail!("invalid static Mach-O table size");
         }
+        if self.info.architecture == "i386" {
+            let size = len as u64;
+            let end = address
+                .checked_add(size)
+                .context("Mach-O table address overflow")?;
+            let mut mappings = self.info.segments.iter().filter(|segment| {
+                ranges_overlap(address..end, segment.address, segment.memory_size)
+            });
+            let segment = mappings
+                .next()
+                .context("Mach-O table lacks a segment mapping")?;
+            if !segment.readable || segment.writable || mappings.next().is_some() {
+                bail!("Mach-O table lacks a unique read-only segment mapping");
+            }
+            if self.encryption_at(address).is_some() {
+                bail!("Mach-O table lies in an encrypted range");
+            }
+            let offset = segment_file_offset(segment, address, size)
+                .context("Mach-O table lacks a complete file-backed segment mapping")?;
+            let bytes = self.read_mapped_bytes(address, len)?.bytes;
+            ensure!(bytes.len() == len, "Mach-O table is truncated");
+            return Ok((offset, bytes));
+        }
         let size = len as u64;
         let end = address
             .checked_add(size)
@@ -6326,6 +6382,69 @@ impl Image {
             )),
             None => Ok((offset, bytes.to_vec())),
         }
+    }
+
+    /// The C++ classes and vtables an image's own RTTI describes, built
+    /// without a function index, for graph analysis of Mach-O i386 code.
+    pub(crate) fn analysis_classes(&self) -> Option<Arc<crate::classes::AnalysisClasses>> {
+        if self.info.format != "macho" || self.info.architecture != "i386" {
+            return None;
+        }
+        self.function_evidence
+            .analysis_classes
+            .get_or_init(|| crate::classes::analysis_model(self))
+            .clone()
+    }
+
+    /// The defined Mach-O symbols of a thin image or selected slice, as
+    /// `(address, name, is_code)`, and whether a bound cut the table.
+    pub(crate) fn macho_symbol_rows(
+        &self,
+        limit: usize,
+    ) -> Result<Option<(Vec<(u64, String, bool)>, bool)>> {
+        if self.info.format != "macho"
+            || self.fileset_header.is_some()
+            || self.dyld.is_some()
+            || limit == 0
+        {
+            return Ok(None);
+        }
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| anyhow!("image file lock poisoned"))?;
+        let cache = object::read::ReadCache::new(file.try_clone()?);
+        let bounded = BoundedObjectRead::new(&cache, self.macho_slice.as_ref());
+        let Ok(object) = object::File::parse(&bounded) else {
+            return Ok(None);
+        };
+        if !matches!(object, object::File::MachO32(_) | object::File::MachO64(_)) {
+            return Ok(None);
+        }
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        for symbol in object.symbols() {
+            if rows.len() >= limit {
+                truncated = true;
+                break;
+            }
+            if !symbol.is_definition() || symbol.address() == 0 {
+                continue;
+            }
+            let is_code = match symbol.kind() {
+                SymbolKind::Text => true,
+                SymbolKind::Data | SymbolKind::Tls => false,
+                _ => continue,
+            };
+            let Ok(name) = symbol.name() else {
+                continue;
+            };
+            if name.is_empty() {
+                continue;
+            }
+            rows.push((symbol.address(), name.to_owned(), is_code));
+        }
+        Ok(Some((rows, truncated)))
     }
 
     /// The loader fixups of a standalone Mach-O image, decoded once from
@@ -10792,15 +10911,17 @@ fn parse_object_info<'data, R: ReadRef<'data>>(
         architecture_variant,
         armv7_macho_entry: None,
     };
-    if let object::File::MachO32(file) = object
-        && is_macho_armv7(file)
-    {
-        validate_macho_layout(file, length)?;
-        match prove_macho_armv7_entry(file, &info, &high_vm_segments, length) {
-            Ok(entry) => info.armv7_macho_entry = Some(entry),
-            Err(reason) => open_warnings.push(format!(
-                "Mach-O ARMv7 native entry analysis is unsupported: {reason:#}"
-            )),
+    if let object::File::MachO32(file) = object {
+        if is_macho_armv7(file) {
+            validate_macho_layout(file, length)?;
+            match prove_macho_armv7_entry(file, &info, &high_vm_segments, length) {
+                Ok(entry) => info.armv7_macho_entry = Some(entry),
+                Err(reason) => open_warnings.push(format!(
+                    "Mach-O ARMv7 native entry analysis is unsupported: {reason:#}"
+                )),
+            }
+        } else if is_macho_i386(file) {
+            validate_macho_layout(file, length)?;
         }
     }
     Ok((info, high_vm_segments))
@@ -10932,6 +11053,15 @@ fn is_macho_armv7<'data, E: object::Endian, R: ReadRef<'data>>(
     file.is_little_endian()
         && header.cputype(endian) == macho::CPU_TYPE_ARM
         && header.cpusubtype(endian).id() == macho::CPU_SUBTYPE_ARM_V7
+}
+
+/// Whether a 32-bit Mach-O image is an i386 one of any recognized subtype.
+fn is_macho_i386<'data, E: object::Endian, R: ReadRef<'data>>(
+    file: &MachOFile<'data, macho::MachHeader32<E>, R>,
+) -> bool {
+    let header = file.macho_header();
+    let endian = file.endian();
+    file.is_little_endian() && header.cputype(endian) == macho::CPU_TYPE_X86
 }
 
 fn validate_macho_layout<'data, Mach: MachHeader, R: ReadRef<'data>>(

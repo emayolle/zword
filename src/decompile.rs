@@ -2106,6 +2106,42 @@ impl Expression<'_> {
                 bits,
                 lane_bits,
             } => format!("swap_bytes{bits}({lane_bits}, {})", self.value(value)),
+            Value::X86FloatConvert {
+                value,
+                from_bits,
+                to_bits,
+            } => format!(
+                "x86_float_convert_{from_bits}_{to_bits}({})",
+                self.value(value)
+            ),
+            Value::X87Float {
+                op,
+                bits,
+                integer_bits,
+                left,
+                source,
+            } => {
+                use crate::ir::X86FloatOp::*;
+                let name = match op {
+                    Add => "add",
+                    Subtract => "sub",
+                    Multiply => "mul",
+                    Divide => "div",
+                    FromSigned => "from_signed",
+                    ToSigned => "to_signed",
+                    ToSignedTruncate => "to_signed_truncate",
+                    _ => "operation",
+                };
+                let integer = integer_bits.map_or_else(String::new, |width| format!("_i{width}"));
+                match left {
+                    Some(left) => format!(
+                        "x87_{name}{bits}{integer}({}, {})",
+                        self.value(left),
+                        self.value(source)
+                    ),
+                    None => format!("x87_{name}{bits}{integer}({})", self.value(source)),
+                }
+            }
             Value::CountLeadingZeros { value, bits } => {
                 format!("clz{bits}({})", self.value(value))
             }
@@ -2149,6 +2185,17 @@ impl Expression<'_> {
                     self.value(value)
                 )
             }
+            Value::PackedShift {
+                op,
+                value,
+                count,
+                bits,
+                lane_bits,
+            } => format!(
+                "packed_shift{bits}({lane_bits}, {op:?}, {}, {})",
+                self.value(value),
+                self.value(count)
+            ),
             Value::Arm32Add8Ge { left, right } => {
                 format!("arm32_add8_ge({}, {})", self.value(left), self.value(right))
             }
@@ -2194,10 +2241,40 @@ impl Expression<'_> {
                     PackedBinaryOp::UnsignedSaturatingSubtract => "packed_usat_sub",
                     PackedBinaryOp::CompareEqual => "packed_cmp_eq",
                     PackedBinaryOp::AddPairs => "packed_add_pairs",
+                    PackedBinaryOp::CompareGreaterSigned => "packed_cmp_gt_signed",
+                    PackedBinaryOp::MultiplyUnsignedDoubleWord => "packed_mul_udw",
+                    PackedBinaryOp::MultiplyHighUnsigned => "packed_mulhuw",
+                    PackedBinaryOp::MultiplyHighSigned => "packed_mulhw",
                 };
                 let left = self.value(left);
                 let right = self.value(right);
                 format!("{name}{bits}({lane_bits}, {left}, {right})")
+            }
+            Value::PackedPack {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                let name = match op {
+                    crate::ir::PackedPackOp::UnsignedSaturate => "packed_packus",
+                    crate::ir::PackedPackOp::SignedSaturate => "packed_packss",
+                };
+                let left = self.value(left);
+                let right = self.value(right);
+                format!("{name}{bits}({lane_bits}, {left}, {right})")
+            }
+            Value::PackedFloat {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                let left = self.value(left);
+                let right = self.value(right);
+                format!("packed_float_{op:?}{bits}({lane_bits}, {left}, {right})")
             }
             Value::Select {
                 condition,

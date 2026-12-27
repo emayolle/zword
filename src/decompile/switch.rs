@@ -219,6 +219,18 @@ struct Evaluate<'a> {
     /// only: comparisons and selections are evaluated too, so that the
     /// clamp `sel <= N ? sel : 0` reads the row it picks.
     selects: bool,
+    /// For an i386 PIC table, whose base address is loaded from a frame
+    /// slot: the base value the evidence proves the target expression uses.
+    /// A load that is not from the table bytes evaluates to it, so the
+    /// expression is checked against the table's rows without evaluating
+    /// the frame slot itself.
+    base: Option<u128>,
+    /// Every guard predecessor's selector: an i386 dispatch reached from
+    /// several guards has one selector value per predecessor, and all of
+    /// them take the value being tested for the switch case.
+    selector_values: &'a [ValueId],
+    /// Phi values whose operands are being evaluated, to stop at a cycle.
+    active_phis: Vec<ValueId>,
 }
 
 /// Most operations compared when two address expressions are matched.
@@ -266,11 +278,76 @@ fn same_value(function: &Function, a: ValueId, b: ValueId, budget: &mut usize) -
     }
 }
 
+/// An address as a base and a constant offset.
+fn peeled_address(function: &Function, mut id: ValueId) -> Option<(ValueId, i64)> {
+    let mut offset: i64 = 0;
+    for _ in 0..MAX_SAME_NODES {
+        let Some(value) = function.values.get(id as usize) else {
+            return None;
+        };
+        let constant = |id: ValueId| -> Option<i64> {
+            let value = function.values.get(id as usize)?;
+            let Op::Const(constant) = &value.op else {
+                return None;
+            };
+            match value.bits {
+                32 => Some(i64::from(constant.get() as u32 as i32)),
+                64 => Some(constant.get() as u64 as i64),
+                _ => None,
+            }
+        };
+        match &value.op {
+            Op::Bin(BinaryOp::Add, a, b) => {
+                if let Some(c) = constant(*b) {
+                    offset = offset.wrapping_add(c);
+                    id = *a;
+                } else if let Some(c) = constant(*a) {
+                    offset = offset.wrapping_add(c);
+                    id = *b;
+                } else {
+                    break;
+                }
+            }
+            Op::Bin(BinaryOp::Subtract, a, b) => {
+                if let Some(c) = constant(*b) {
+                    offset = offset.wrapping_sub(c);
+                    id = *a;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    Some((id, offset))
+}
+
+/// Whether stores of `store_bytes` at `store` and `load_bytes` at `load`
+/// cannot touch the same bytes, because both are one base plus constants.
+fn different_addresses(
+    function: &Function,
+    store: ValueId,
+    store_bytes: i64,
+    load: ValueId,
+    load_bytes: i64,
+) -> bool {
+    let (Some((store_base, store_at)), Some((load_base, load_at))) = (
+        peeled_address(function, store),
+        peeled_address(function, load),
+    ) else {
+        return false;
+    };
+    if !same_value(function, store_base, load_base, &mut { MAX_SAME_NODES }) {
+        return false;
+    }
+    store_at + store_bytes <= load_at || load_at + load_bytes <= store_at
+}
+
 impl Evaluate<'_> {
     /// Whether `id` reads the selector again: a load of the selector's
     /// width from the address the selector was loaded from, in the memory
-    /// state it was loaded in, so that nothing the function does can have
-    /// changed the bytes between the two.
+    /// state it was loaded in, or after stores that provably write none of
+    /// those bytes.
     fn reloads(&self, id: ValueId) -> bool {
         let Some((mem, addr)) = self.reload else {
             return false;
@@ -285,9 +362,45 @@ impl Evaluate<'_> {
         else {
             return false;
         };
-        at == mem
-            && value.bits == self.function.value(self.sel).bits
-            && same_value(self.function, from, addr, &mut { MAX_SAME_NODES })
+        if value.bits != self.function.value(self.sel).bits
+            || !same_value(self.function, from, addr, &mut { MAX_SAME_NODES })
+        {
+            return false;
+        }
+        if at == mem {
+            return true;
+        }
+        if !self.forward {
+            return false;
+        }
+        let selector_bytes = i64::from(value.bits.div_ceil(8));
+        let mut cursor = at;
+        for _ in 0..64 {
+            if cursor == mem {
+                return true;
+            }
+            let Some(Op::Store {
+                mem_in,
+                addr: to,
+                v,
+            }) = self
+                .function
+                .values
+                .get(cursor as usize)
+                .map(|value| &value.op)
+            else {
+                return false;
+            };
+            let store_bytes = i64::from(self.function.value(*v).bits.div_ceil(8));
+            if !different_addresses(self.function, *to, store_bytes, addr, selector_bytes) {
+                return false;
+            }
+            if *mem_in == cursor {
+                return false;
+            }
+            cursor = *mem_in;
+        }
+        false
     }
 
     /// With the layer, the value a load reads straight from the store that
@@ -328,7 +441,7 @@ impl Evaluate<'_> {
     }
 
     fn eval(&mut self, id: ValueId) -> Option<u128> {
-        if id == self.sel {
+        if id == self.sel || self.selector_values.contains(&id) {
             return Some(self.value & mask(self.function.value(id).bits));
         }
         if self.reloads(id) {
@@ -352,6 +465,25 @@ impl Evaluate<'_> {
         }
         let result = match &value.op {
             Op::Const(constant) => constant.get(),
+            Op::Phi { inputs, .. } => {
+                // A loop's phi may take its own value back on the back edge.
+                // Skip those cyclic inputs and require the others to agree.
+                self.active_phis.push(id);
+                let mut result = None;
+                for &(_, input) in inputs.iter() {
+                    if self.active_phis.contains(&input) {
+                        continue;
+                    }
+                    let value = self.eval(input)?;
+                    if result.is_some_and(|old| old != value) {
+                        self.active_phis.pop();
+                        return None;
+                    }
+                    result = Some(value);
+                }
+                self.active_phis.pop();
+                result?
+            }
             Op::Bin(op, a, b) => {
                 let (a, b) = (self.eval(*a)?, self.eval(*b)?);
                 match op {
@@ -414,19 +546,25 @@ impl Evaluate<'_> {
                 self.eval(stored)?
             }
             Op::Load { addr, .. } => {
-                let address = u64::try_from(self.eval(*addr)?).ok()?;
-                let size = u64::from(bits / 8);
-                if bits % 8 != 0 || size == 0 || size > MAX_LOAD_BYTES {
-                    return None;
+                let table_load = self.eval(*addr).and_then(|address| {
+                    let address = u64::try_from(address).ok()?;
+                    let size = u64::from(bits / 8);
+                    if bits % 8 != 0 || size == 0 || size > MAX_LOAD_BYTES {
+                        return None;
+                    }
+                    let mut loaded = 0u128;
+                    for index in 0..size {
+                        let at = address.checked_add(index)?;
+                        let byte = *self.table.get(&at)?;
+                        self.read.insert(at, byte);
+                        loaded |= u128::from(byte) << (8 * index);
+                    }
+                    Some(loaded)
+                });
+                match table_load {
+                    Some(loaded) => loaded,
+                    None => self.base?,
                 }
-                let mut loaded = 0u128;
-                for index in 0..size {
-                    let at = address.checked_add(index)?;
-                    let byte = *self.table.get(&at)?;
-                    self.read.insert(at, byte);
-                    loaded |= u128::from(byte) << (8 * index);
-                }
-                loaded
             }
             _ => return None,
         };
@@ -465,16 +603,33 @@ fn recover_one(
     else {
         return None;
     };
-    let &[guard] = block.preds.as_slice() else {
-        return None;
-    };
-    if guard == dispatch {
+    if block.preds.is_empty() {
         return None;
     }
-    let (sel, high) = admitted(function, guard, dispatch)?;
+    let mut selectors = Vec::with_capacity(block.preds.len());
+    let mut high = None;
+    let mut guard = dispatch;
+    for &pred in &block.preds {
+        if pred == dispatch {
+            return None;
+        }
+        let (sel, upper) = admitted(function, pred, dispatch)?;
+        if high.is_some_and(|known| known != upper) {
+            return None;
+        }
+        high = Some(upper);
+        selectors.push(sel);
+        if guard == dispatch {
+            guard = pred;
+        }
+    }
+    let Some(high) = high else {
+        return None;
+    };
     if high >= MAX_CASES {
         return None;
     }
+    let sel = selectors[0];
     let rounded = match &evidence.selector_proof {
         Some(SelectorProof::RoundedUnsigned {
             input_upper_bound,
@@ -524,6 +679,12 @@ fn recover_one(
             nodes: 0,
             memo: Default::default(),
             selects: clamped || clamps,
+            base: (evidence.encoding == "i386_base_relative_i32")
+                .then_some(evidence.target_base)
+                .flatten()
+                .map(u128::from),
+            selector_values: &selectors,
+            active_phis: Vec::new(),
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -608,6 +769,9 @@ fn recover_masked(
             nodes: 0,
             memo: Default::default(),
             selects: false,
+            base: None,
+            selector_values: &[],
+            active_phis: Vec::new(),
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;

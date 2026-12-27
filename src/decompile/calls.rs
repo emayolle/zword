@@ -992,6 +992,13 @@ pub fn function_convention(
         {
             Some(crate::x86_32_abi::own_convention(ir))
         }
+        false
+            if ir.schema_version >= crate::ir::I386_ABI_IR_SCHEMA_VERSION
+                && side.format == "macho"
+                && side.architecture == "i386" =>
+        {
+            Some(crate::x86_32_abi::platform_convention())
+        }
         false => image_convention(ir.schema_version, side),
     }
 }
@@ -1001,6 +1008,12 @@ pub fn function_convention(
 /// graph of a verified mode from IR schema 61 (`crate::ir::aapcs32_graph`),
 /// which has no convention without a schema.
 pub fn image_convention(schema: u32, side: &GraphSideInfo) -> Option<CallConvention> {
+    if schema >= crate::ir::I386_ABI_IR_SCHEMA_VERSION
+        && side.format == "macho"
+        && side.architecture == "i386"
+    {
+        return Some(crate::x86_32_abi::platform_convention());
+    }
     if schema >= crate::ir::ARM32_INDIRECT_IR_SCHEMA_VERSION
         && side.architecture == "arm"
         && side.arm_mode.is_some()
@@ -2364,6 +2377,14 @@ fn assumption(function: &mut Function, convention: CallConvention) -> Assumption
 ///
 /// `schema` is the IR schema of the function's lift: from schema 61 an
 /// ARM32 graph's tail calls are AAPCS32 calls ([`image_convention`]).
+/// Materialize the i386 stack arguments a call's predecessors stored (see
+/// `calls_i386::materialize`).
+pub(crate) fn materialize_i386_stack_arguments(
+    function: &mut Function,
+) -> BTreeMap<InsnIx, Vec<(usize, ValueId)>> {
+    i386::materialize(function)
+}
+
 pub fn prepare(function: &mut Function, side: Option<&GraphSideInfo>, schema: u32) -> u32 {
     prepare_with(function, side, schema, false, false, false)
 }
@@ -3097,27 +3118,135 @@ pub(super) fn sp_entry_offset(function: &Function, mut value: ValueId, sp: VarId
 
 /// `value` as an offset from the stack pointer at function entry.
 pub fn entry_stack_offset(function: &Function, value: ValueId, sp: VarId) -> Option<i64> {
-    let value = function.values.get(value as usize)?;
-    let leaf = |id: ValueId| match function.values.get(id as usize).map(|value| &value.op) {
-        Some(Op::LiveIn(var)) if *var == sp => Some(None),
-        Some(Op::Const(constant)) => Some(Some(constant.get())),
-        _ => None,
-    };
-    let signed = |constant: u128| match value.bits {
-        64 => Some(constant as u64 as i64),
-        32 => Some(i64::from(constant as u32 as i32)),
-        _ => None,
-    };
-    match &value.op {
-        Op::LiveIn(var) if *var == sp => Some(0),
-        Op::Bin(BinaryOp::Add, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) | (Some(constant), None) => signed(constant),
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum State {
+        Pending,
+        Value(i64, bool),
+        Invalid,
+    }
+    // The operands of a stack-pointer expression: only constants, the stack
+    // pointer, additions/subtractions and joins. Gather the reachable arena
+    // values once and solve the few phi equations by iteration.
+    let mut nodes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut work = vec![value];
+    while let Some(id) = work.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(item) = function.values.get(id as usize) else {
+            continue;
+        };
+        nodes.push(id);
+        match &item.op {
+            Op::Bin(BinaryOp::Add | BinaryOp::Subtract, a, b) => {
+                work.push(*a);
+                work.push(*b);
+            }
+            Op::Phi { inputs, .. } => {
+                for &(_, input) in inputs.iter() {
+                    if input != id {
+                        work.push(input);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut states: std::collections::HashMap<ValueId, State> =
+        std::collections::HashMap::with_capacity(nodes.len());
+    for &id in &nodes {
+        states.insert(id, State::Pending);
+    }
+    let signed = |bits: u16, constant: u128| -> Option<i64> {
+        match bits {
+            64 => Some(constant as u64 as i64),
+            32 => Some(i64::from(constant as u32 as i32)),
             _ => None,
-        },
-        Op::Bin(BinaryOp::Subtract, a, b) => match (leaf(*a)?, leaf(*b)?) {
-            (None, Some(constant)) => signed(constant).and_then(i64::checked_neg),
-            _ => None,
-        },
+        }
+    };
+    for _ in 0..=nodes.len() {
+        let mut changed = false;
+        for &id in &nodes {
+            let Some(item) = function.values.get(id as usize) else {
+                continue;
+            };
+            let next = match &item.op {
+                Op::LiveIn(var) if *var == sp => State::Value(0, true),
+                Op::Const(constant) => match signed(item.bits, constant.get()) {
+                    Some(value) => State::Value(value, false),
+                    None => State::Invalid,
+                },
+                Op::Bin(BinaryOp::Add, a, b) => match (states.get(a), states.get(b)) {
+                    (
+                        Some(State::Value(left, left_stack)),
+                        Some(State::Value(right, right_stack)),
+                    ) if !(*left_stack && *right_stack) => match left.checked_add(*right) {
+                        Some(value) => State::Value(value, *left_stack || *right_stack),
+                        None => State::Invalid,
+                    },
+                    (Some(State::Invalid), _) | (_, Some(State::Invalid)) => State::Invalid,
+                    _ => State::Pending,
+                },
+                Op::Bin(BinaryOp::Subtract, a, b) => match (states.get(a), states.get(b)) {
+                    (
+                        Some(State::Value(left, left_stack)),
+                        Some(State::Value(right, right_stack)),
+                    ) if !*right_stack => match left.checked_sub(*right) {
+                        Some(value) => State::Value(value, *left_stack),
+                        None => State::Invalid,
+                    },
+                    (Some(State::Invalid), _) | (_, Some(State::Invalid)) => State::Invalid,
+                    _ => State::Pending,
+                },
+                Op::Phi { inputs, .. } => {
+                    let mut agreed: Option<(i64, bool)> = None;
+                    let mut pending = false;
+                    let mut invalid = false;
+                    for &(_, input) in inputs.iter() {
+                        if input == id {
+                            continue;
+                        }
+                        match states.get(&input) {
+                            Some(State::Value(offset, stack)) => match agreed {
+                                None => agreed = Some((*offset, *stack)),
+                                Some(seen) if seen == (*offset, *stack) => {}
+                                Some(_) => {
+                                    invalid = true;
+                                    break;
+                                }
+                            },
+                            Some(State::Invalid) => {
+                                invalid = true;
+                                break;
+                            }
+                            _ => pending = true,
+                        }
+                    }
+                    if invalid {
+                        State::Invalid
+                    } else if let Some((offset, stack)) = agreed {
+                        State::Value(offset, stack)
+                    } else if pending {
+                        State::Pending
+                    } else {
+                        State::Invalid
+                    }
+                }
+                _ => State::Invalid,
+            };
+            let previous = states.get(&id).copied().unwrap_or(State::Pending);
+            if next != previous {
+                states.insert(id, next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    match states.get(&value).copied() {
+        Some(State::Value(offset, true)) => Some(offset),
         _ => None,
     }
 }
@@ -3793,6 +3922,7 @@ fn passed_through<'a>(
         None,
         None,
         callees,
+        None,
         false,
         0,
         calls_at,
@@ -3818,6 +3948,7 @@ fn arguments(
     frame: Option<&Frame>,
     prototype: Option<Prototype>,
     callees: &dyn CalleeSource,
+    i386_stack_args: Option<&[(usize, ValueId)]>,
     tail: bool,
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
@@ -3829,7 +3960,7 @@ fn arguments(
         return (Vec::new(), Source::Unknown);
     };
     if let CallConvention::I386(call) = convention {
-        return i386::arguments(function, site, frame, call, calls_at);
+        return i386::arguments(function, site, frame, call, calls_at, i386_stack_args);
     }
     let mips_o32 = convention == CallConvention::MipsO32;
     if mips_o32 && !matches!(site.target, Target::Direct { .. }) {
@@ -4731,6 +4862,7 @@ fn describe(
     instruction: InsnIx,
     callees: &dyn CalleeSource,
     frame: Option<&Frame>,
+    i386_stack_args: Option<&[(usize, ValueId)]>,
     tail: bool,
     further: usize,
     calls_at: &BTreeSet<InsnIx>,
@@ -5055,6 +5187,7 @@ fn describe(
             frame,
             prototype,
             callees,
+            i386_stack_args,
             tail,
             further,
             calls_at,
@@ -5737,6 +5870,7 @@ pub fn recover(function: &Function, callees: &dyn CalleeSource) -> CallTable {
         function,
         callees,
         &BTreeMap::new(),
+        &BTreeMap::new(),
         false,
         false,
         false,
@@ -5759,6 +5893,7 @@ pub(super) fn recover_with_objc_arc(
     function: &Function,
     callees: &dyn CalleeSource,
     objc_arc_calls: &BTreeMap<u64, ObjcArcRegister>,
+    i386_stack_args: &BTreeMap<InsnIx, Vec<(usize, ValueId)>>,
     explicit_call_arguments: bool,
     arc_contracts: bool,
     carry_through_loads: bool,
@@ -5823,6 +5958,7 @@ pub(super) fn recover_with_objc_arc(
             instruction,
             callees,
             frame,
+            i386_stack_args.get(&instruction).map(Vec::as_slice),
             value.is_none(),
             reach,
             &calls_at,

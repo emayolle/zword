@@ -592,6 +592,20 @@ impl<'a> Walk<'a> {
                 .iter()
                 .position(|known| *known == Some(*var))
                 .map(|position| position as u32 + 1),
+            // A 32-bit x86 stack argument read at the entry stack pointer:
+            // the image's caller-clean conventions pass every parameter on
+            // the stack, so a load at `sp + k * word` is parameter `k`.
+            Op::Load { addr, .. }
+                if matches!(self.convention, Some(crate::ir::CallConvention::I386(_))) =>
+            {
+                let (root, offset) = self.parts(*addr);
+                let word = self.model.word() as i64;
+                if root == Root::Sp && offset > 0 && offset % word == 0 && (offset / word) <= 32 {
+                    Some((offset / word) as u32)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -609,10 +623,11 @@ impl<'a> Walk<'a> {
         let Op::Load { addr, mem } = self.op(table)? else {
             return None;
         };
-        if self.bits(table) != 64
+        let word = self.model.word() as i64;
+        if self.bits(table) != (self.model.word() * 8) as u16
             || slot < 0
-            || slot % 8 != 0
-            || slot >= 8 * super::MAX_SLOTS as i64
+            || slot % word != 0
+            || slot >= word * super::MAX_SLOTS as i64
         {
             return None;
         }
@@ -620,7 +635,7 @@ impl<'a> Walk<'a> {
         Some(VptrLoad {
             root,
             offset,
-            slot: (slot / 8) as usize,
+            slot: (slot / word) as usize,
             value: table,
             mem: *mem,
         })
@@ -642,7 +657,10 @@ impl<'a> Walk<'a> {
             match self.op(mem)? {
                 Op::Store { mem_in, addr, v } => {
                     let (root, offset) = self.object(*addr);
-                    if root == load.root && offset == load.offset && self.bits(*v) == 64 {
+                    if root == load.root
+                        && offset == load.offset
+                        && self.bits(*v) == (self.model.word() * 8) as u16
+                    {
                         let table = *self.model.by_address.get(&self.constant(*v, 4)?)?;
                         return Some((
                             table,

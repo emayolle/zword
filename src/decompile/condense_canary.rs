@@ -444,19 +444,30 @@ const MAX_STATUS_ROUNDS: usize = 4;
 /// the simplification anyway: the caller made constants nothing has
 /// propagated yet (`run_darwin`, `sccp::fold_read_only`). `float_slices`
 /// is profile bit 66 (`condense_demand::run`).
+#[allow(clippy::too_many_arguments)]
 pub fn run_and_simplify(
     function: &mut Function,
     options: &simplify::Options,
     mut stats: simplify::Stats,
     pending: bool,
     float_slices: bool,
+    convention: Option<crate::ir::CallConvention>,
+    frame_indexes: bool,
 ) -> simplify::Stats {
     if stats.limit.is_some() {
         return stats;
     }
     let canary = run(function);
-    let mut status =
-        super::condense_status::run(function) | super::condense_demand::run(function, float_slices);
+    let narrow_partial = matches!(convention, Some(crate::ir::CallConvention::I386(_)));
+    let aliasing = narrow_partial
+        .then(|| super::condense_alias::Aliasing::for_profile(function, convention, frame_indexes));
+    let mut status = super::condense_status::run(function)
+        | super::condense_demand::run_with_aliasing(
+            function,
+            float_slices,
+            aliasing.as_ref(),
+            narrow_partial,
+        );
     if !(canary || status || pending) {
         return stats;
     }
@@ -466,7 +477,12 @@ pub fn run_and_simplify(
     for round in 0..MAX_STATUS_ROUNDS {
         if round > 0 {
             status = super::condense_status::run(function)
-                | super::condense_demand::run(function, float_slices);
+                | super::condense_demand::run_with_aliasing(
+                    function,
+                    float_slices,
+                    aliasing.as_ref(),
+                    narrow_partial,
+                );
             if !status {
                 break;
             }

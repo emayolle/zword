@@ -1313,3 +1313,97 @@ fn a_stored_i386_import_annotation_is_witnessed_by_its_bytes() {
     let record = moved.blocks[0].instructions[1].clone();
     assert_eq!(witnessed_import_slot(&moved.blocks, &record), None);
 }
+
+#[test]
+fn a_vtable_call_through_this_is_seen_by_the_stack_walk() {
+    // push ebp; mov ebp, esp; mov esi, [ebp+8]; mov ecx, [esi];
+    // call dword ptr [ecx+8]; ret
+    let graph = graph(vec![block(
+        0x401000,
+        &[
+            0x55, 0x8b, 0xec, 0x8b, 0x75, 0x08, 0x8b, 0x0e, 0xff, 0x51, 0x08, 0xc3,
+        ],
+        &[],
+    )]);
+    let mut facts = Vec::new();
+    let report = walk(
+        &graph,
+        &mut |_, _, _| CallStep::Pops(0),
+        &mut |record, _, state| {
+            if record.address == 0x401006 {
+                facts.push((
+                    record.address,
+                    state.values[index_of(Register::ESI).unwrap()],
+                ));
+            }
+            if record.address == 0x401008 {
+                facts.push((
+                    record.address,
+                    state.values[index_of(Register::ECX).unwrap()],
+                ));
+            }
+        },
+        &|_| false,
+    );
+    assert!(report.conflict == false);
+    assert_eq!(
+        facts,
+        [
+            (0x401006, Some(RegFact::Object(ObjectOrigin::This)),),
+            (0x401008, Some(RegFact::Vtable(ObjectOrigin::This)),),
+        ]
+    );
+}
+
+#[test]
+fn call_next_and_a_frame_slot_carry_a_pic_constant() {
+    // push ebp; mov ebp, esp; call $+5; pop ebx;
+    // mov [ebp-4], ebx; mov ecx, [ebp-4]; ret
+    let graph = graph(vec![block(
+        0x401000,
+        &[
+            0x55, 0x8b, 0xec, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x89, 0x5d, 0xfc, 0x8b, 0x4d,
+            0xfc, 0xc3,
+        ],
+        &[],
+    )]);
+    let mut seen = None;
+    let _ = walk(
+        &graph,
+        &mut caller_clean_step,
+        &mut |record, _, state| {
+            if record.address == 0x40100f {
+                seen = Some((
+                    state.values[index_of(Register::EBX).unwrap()],
+                    state.values[index_of(Register::ECX).unwrap()],
+                ));
+            }
+        },
+        &|_| false,
+    );
+    assert_eq!(
+        seen,
+        Some((
+            Some(RegFact::Constant(0x401008)),
+            Some(RegFact::Constant(0x401008)),
+        ))
+    );
+}
+
+#[test]
+fn a_computed_indirect_call_on_macho_i386_is_accounted_evidence() {
+    let mut graph = graph(vec![block(0x401000, &[0xff, 0xd0, 0xc3], &[])]);
+    graph.format = "macho".to_owned();
+    graph.status = AnalysisStatus::Partial;
+    graph
+        .warnings
+        .push("unresolved indirect call at 0x401000".to_owned());
+    account_indirect_calls(&mut graph);
+    assert_eq!(graph.status, AnalysisStatus::Complete);
+    assert_eq!(graph.warnings.len(), 1);
+    assert!(
+        graph.warnings[0].starts_with(INDIRECT_CALL_WARNING_PREFIX),
+        "{}",
+        graph.warnings[0]
+    );
+}

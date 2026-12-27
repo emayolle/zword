@@ -4,7 +4,7 @@ use iced_x86::{Instruction, Mnemonic, OpKind};
 
 use super::{
     Effect, LiftStatus, Location, Value, X86BitCountOp, X86BitUpdate,
-    effective_address_with_absolute, location_bits, read, register_slice,
+    effective_address_with_absolute, location_bits, read, register_slice_for,
 };
 
 pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
@@ -48,7 +48,7 @@ fn bit_test(instruction: &Instruction, update: Option<X86BitUpdate>) -> Option<E
             bits: 8,
         },
         OpKind::Register if matches!(target, Location::Register { .. }) => {
-            let slice = register_slice(instruction.op1_register())?;
+            let slice = register_slice_for(instruction, instruction.op1_register())?;
             if u16::from(slice.bits) != bits {
                 return None;
             }
@@ -70,7 +70,7 @@ fn bit_count(instruction: &Instruction, op: X86BitCountOp) -> Option<Effect> {
     if instruction.op0_kind() != OpKind::Register {
         return None;
     }
-    let destination = register_slice(instruction.op0_register())?;
+    let destination = register_slice_for(instruction, instruction.op0_register())?;
     let source = rm(instruction, 1)?;
     if !matches!(destination.bits, 16 | 32 | 64)
         || location_bits(&source) != u16::from(destination.bits)
@@ -87,7 +87,7 @@ fn bit_count(instruction: &Instruction, op: X86BitCountOp) -> Option<Effect> {
 fn rm(instruction: &Instruction, index: u32) -> Option<Location> {
     match instruction.op_kind(index) {
         OpKind::Register => Some(Location::Register {
-            slice: register_slice(instruction.op_register(index))?,
+            slice: register_slice_for(instruction, instruction.op_register(index))?,
         }),
         OpKind::Memory => Some(Location::Memory {
             address: effective_address_with_absolute(instruction, true)?,
@@ -101,6 +101,7 @@ fn rm(instruction: &Instruction, index: u32) -> Option<Location> {
 mod tests {
     use iced_x86::{Decoder, DecoderOptions};
 
+    use super::super::register_slice;
     use super::*;
 
     fn decode(bytes: &[u8]) -> Instruction {

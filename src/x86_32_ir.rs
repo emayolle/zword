@@ -9,8 +9,8 @@ use super::{
     BinaryOp, ControlTarget, Effect, EffectiveAddress, EffectiveAddressParts, FlagRule,
     I386_ABI_IR_SCHEMA_VERSION, I386_INTEGER_IR_SCHEMA_VERSION, I386_SEGMENT_IR_SCHEMA_VERSION,
     InstructionIr, LiftStatus, Location, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    binary, binary_constant, decode_hex_into, location_bits, opaque, operand_immediate, read,
-    unsupported, x86_core,
+    X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, binary, binary_constant, decode_hex_into,
+    location_bits, opaque, operand_immediate, read, unsupported, x86_core,
 };
 use crate::analysis::InstructionRecord;
 
@@ -70,11 +70,29 @@ pub(super) fn lift_record_with_leavew(
 }
 
 fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
-    if instruction.has_lock_prefix()
-        || instruction.has_rep_prefix()
-        || instruction.has_repne_prefix()
-    {
+    if instruction.has_lock_prefix() {
         return unsupported("atomic or repeat prefix semantics are not modeled");
+    }
+    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+        && let Some(effects) = lift_string(instruction)
+    {
+        return (LiftStatus::Exact, effects);
+    }
+    if instruction.has_rep_prefix() || instruction.has_repne_prefix() {
+        return unsupported("atomic or repeat prefix semantics are not modeled");
+    }
+    if schema_version >= I386_ABI_IR_SCHEMA_VERSION {
+        let system = match instruction.code() {
+            Code::Ud2 => Some(X86SystemOp::UndefinedOpcode),
+            Code::Int3 => Some(X86SystemOp::Breakpoint),
+            Code::Hlt => Some(X86SystemOp::Halt),
+            Code::Cpuid => Some(X86SystemOp::Cpuid),
+            Code::Rdtsc => Some(X86SystemOp::Rdtsc),
+            _ => None,
+        };
+        if let Some(op) = system {
+            return (LiftStatus::Exact, vec![Effect::X86System { op }]);
+        }
     }
     let operands = Operands {
         instruction,
@@ -113,6 +131,23 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
             };
         }
         FlowControl::Call if instruction.op0_kind() == OpKind::NearBranch32 => {
+            if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+                && instruction.near_branch_target() == instruction.next_ip()
+            {
+                // `call $+5` pushes the address of the next instruction:
+                // the position-independent code base, not a call.
+                let address = Value::Constant {
+                    value: instruction.next_ip() & u64::from(u32::MAX),
+                    bits: 32,
+                };
+                return (
+                    LiftStatus::Exact,
+                    vec![
+                        write(stack_memory("esp", 32, -4), address),
+                        adjust_stack_pointer(BinaryOp::Subtract, 4),
+                    ],
+                );
+            }
             return (
                 LiftStatus::Partial,
                 vec![
@@ -158,8 +193,44 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
         _ => return unsupported("control flow form is not modeled for 32-bit x86"),
     }
 
+    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+        && let Some(effects) = lift_x87(operands)
+    {
+        return (LiftStatus::Exact, effects);
+    }
+    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+        && let Some((status, effects)) = super::x86_simd::lift(instruction)
+    {
+        return (status, effects);
+    }
+    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+        && let Some((status, effects)) = super::x86_simd::lift_integer_arithmetic(instruction)
+    {
+        return (status, effects);
+    }
+    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd::lift_i386_extra(instruction)
+    {
+        return (LiftStatus::Exact, effects);
+    }
+    if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd_shuffle::lift(instruction)
+    {
+        return (LiftStatus::Exact, effects);
+    }
+    if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd::lift_float(instruction)
+    {
+        return (LiftStatus::Exact, effects);
+    }
+    if schema_version >= super::X86_PACKED_CONVERT_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd::lift_packed_convert(instruction)
+    {
+        return (LiftStatus::Exact, effects);
+    }
     let effects = match instruction.mnemonic() {
         Mnemonic::Nop => Some(vec![Effect::Nop]),
+        Mnemonic::Pause if schema_version >= I386_ABI_IR_SCHEMA_VERSION => Some(vec![Effect::Nop]),
         Mnemonic::Mov => lift_mov(operands),
         Mnemonic::Movsx | Mnemonic::Movzx => lift_extend(operands),
         Mnemonic::Lea => lift_lea(operands),
@@ -173,18 +244,325 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
         Mnemonic::And => lift_binary(operands, BinaryOp::And, FlagRule::X86Logic, true),
         Mnemonic::Or => lift_binary(operands, BinaryOp::Or, FlagRule::X86Logic, true),
         Mnemonic::Xor => lift_binary(operands, BinaryOp::Xor, FlagRule::X86Logic, true),
-        _ if schema_version >= I386_INTEGER_IR_SCHEMA_VERSION => lift_integer(operands),
+        _ if schema_version >= I386_INTEGER_IR_SCHEMA_VERSION => {
+            lift_integer(operands, schema_version)
+        }
         _ => None,
     };
     match effects {
         Some(effects) => (LiftStatus::Exact, effects),
+        None if schema_version >= I386_ABI_IR_SCHEMA_VERSION => x86_core::bounded_opaque(
+            instruction,
+            "instruction or operand form is not modeled for 32-bit x86",
+        ),
         None => unsupported("instruction or operand form is not modeled for 32-bit x86"),
     }
 }
 
-fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
+/// The x87 top of stack as a binary64 register. x87 carries extended
+/// precision, but the forms modeled here load and store C `float` and
+/// `double` values, which binary64 represents exactly.
+fn st0_slice() -> RegisterSlice {
+    RegisterSlice {
+        root: "st0".into(),
+        low_bit: 0,
+        bits: 64,
+    }
+}
+
+/// A 32- or 64-bit x87 memory operand. The generic operand reader stops at
+/// 32 bits, which excludes the `double` forms of `fld`, `fstp` and their
+/// integer counterparts.
+fn x87_memory(operands: Operands<'_>, bits: u16) -> Option<Location> {
+    let instruction = operands.instruction;
+    if instruction.op_kind(0) != OpKind::Memory {
+        return None;
+    }
+    let segment = match instruction.segment_prefix() {
+        Register::FS if operands.model_segments => Some("fs"),
+        Register::GS if operands.model_segments => Some("gs"),
+        Register::FS | Register::GS => return None,
+        _ => None,
+    };
+    if instruction.memory_size().size().checked_mul(8)? != usize::from(bits) {
+        return None;
+    }
+    Some(Location::Memory {
+        address: effective_address(instruction, segment)?,
+        bits,
+    })
+}
+
+fn x87_load(operands: Operands<'_>, bits: u16) -> Option<Vec<Effect>> {
+    let memory = x87_memory(operands, bits)?;
+    let value = if bits == 32 {
+        Value::X86FloatConvert {
+            value: Box::new(read(memory)),
+            from_bits: 32,
+            to_bits: 64,
+        }
+    } else {
+        read(memory)
+    };
+    Some(vec![write(
+        Location::Register { slice: st0_slice() },
+        value,
+    )])
+}
+
+fn x87_store(operands: Operands<'_>, bits: u16) -> Option<Vec<Effect>> {
+    let destination = x87_memory(operands, bits)?;
+    let st0 = read(Location::Register { slice: st0_slice() });
+    let value = if bits == 32 {
+        Value::X86FloatConvert {
+            value: Box::new(st0),
+            from_bits: 64,
+            to_bits: 32,
+        }
+    } else {
+        st0
+    };
+    Some(vec![write(destination, value)])
+}
+
+/// The low 64 bits of a memory slot an x87 extended-precision value uses:
+/// st0 holds binary64, so the slot carries that bit pattern in its low
+/// 64 bits and the remaining 16 bits stay outside the modeled state.
+fn long_double_low(address: EffectiveAddress) -> Location {
+    Location::Memory { address, bits: 64 }
+}
+
+fn x87_load_long_double(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let Location::Memory { address, .. } = x87_memory(operands, 80)? else {
+        return None;
+    };
+    let value = read(long_double_low(address));
+    Some(vec![write(
+        Location::Register { slice: st0_slice() },
+        value,
+    )])
+}
+
+fn x87_store_long_double(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let Location::Memory { address, .. } = x87_memory(operands, 80)? else {
+        return None;
+    };
+    let st0 = read(Location::Register { slice: st0_slice() });
+    Some(vec![write(long_double_low(address), st0)])
+}
+
+fn x87_integer_load(operands: Operands<'_>, bits: u16) -> Option<Vec<Effect>> {
+    let memory = x87_memory(operands, bits)?;
+    let value = Value::X87Float {
+        op: X86FloatOp::FromSigned,
+        bits: 64,
+        integer_bits: Some(bits),
+        left: None,
+        source: Box::new(read(memory)),
+    };
+    Some(vec![write(
+        Location::Register { slice: st0_slice() },
+        value,
+    )])
+}
+
+fn x87_integer_store(operands: Operands<'_>, bits: u16, truncate: bool) -> Option<Vec<Effect>> {
+    let destination = x87_memory(operands, bits)?;
+    let st0 = read(Location::Register { slice: st0_slice() });
+    let op = if truncate {
+        X86FloatOp::ToSignedTruncate
+    } else {
+        X86FloatOp::ToSigned
+    };
+    let value = Value::X87Float {
+        op,
+        bits: 64,
+        integer_bits: Some(bits),
+        left: None,
+        source: Box::new(st0),
+    };
+    Some(vec![write(destination, value)])
+}
+
+fn x87_memory_operand(operands: Operands<'_>, bits: u16) -> Option<Value> {
+    let memory = x87_memory(operands, bits)?;
+    let source = read(memory);
+    Some(if bits == 32 {
+        Value::X86FloatConvert {
+            value: Box::new(source),
+            from_bits: 32,
+            to_bits: 64,
+        }
+    } else {
+        source
+    })
+}
+
+fn x87_arithmetic(operands: Operands<'_>, op: X86FloatOp, bits: u16) -> Option<Vec<Effect>> {
+    let source = x87_memory_operand(operands, bits)?;
+    let st0 = read(Location::Register { slice: st0_slice() });
+    let value = Value::X87Float {
+        op,
+        bits: 64,
+        integer_bits: None,
+        left: Some(Box::new(st0)),
+        source: Box::new(source),
+    };
+    Some(vec![write(
+        Location::Register { slice: st0_slice() },
+        value,
+    )])
+}
+
+fn x87_reverse_arithmetic(
+    operands: Operands<'_>,
+    op: X86FloatOp,
+    bits: u16,
+) -> Option<Vec<Effect>> {
+    let source = x87_memory_operand(operands, bits)?;
+    let st0 = read(Location::Register { slice: st0_slice() });
+    let value = Value::X87Float {
+        op,
+        bits: 64,
+        integer_bits: None,
+        left: Some(Box::new(source)),
+        source: Box::new(st0),
+    };
+    Some(vec![write(
+        Location::Register { slice: st0_slice() },
+        value,
+    )])
+}
+
+/// String transfer, store, load, compare and scan instructions in 32-bit
+/// mode. Their index and count registers are the 32-bit roots.
+fn lift_string(instruction: &Instruction) -> Option<Vec<Effect>> {
+    use Code::*;
+    use X86StringOp::*;
+    let (op, element_bits) = match instruction.code() {
+        Movsb_m8_m8 => (Move, 8),
+        Movsw_m16_m16 => (Move, 16),
+        Movsd_m32_m32 => (Move, 32),
+        Stosb_m8_AL => (Store, 8),
+        Stosw_m16_AX => (Store, 16),
+        Stosd_m32_EAX => (Store, 32),
+        Lodsb_AL_m8 => (Load, 8),
+        Lodsw_AX_m16 => (Load, 16),
+        Lodsd_EAX_m32 => (Load, 32),
+        Cmpsb_m8_m8 => (Compare, 8),
+        Cmpsw_m16_m16 => (Compare, 16),
+        Cmpsd_m32_m32 => (Compare, 32),
+        Scasb_AL_m8 => (Scan, 8),
+        Scasw_AX_m16 => (Scan, 16),
+        Scasd_EAX_m32 => (Scan, 32),
+        _ => return None,
+    };
+    for operand in 0..instruction.op_count() {
+        if !matches!(
+            instruction.op_kind(operand),
+            OpKind::Register
+                | OpKind::MemorySegSI
+                | OpKind::MemorySegESI
+                | OpKind::MemorySegRSI
+                | OpKind::MemorySegDI
+                | OpKind::MemorySegEDI
+                | OpKind::MemorySegRDI
+                | OpKind::MemoryESDI
+                | OpKind::MemoryESEDI
+                | OpKind::MemoryESRDI
+        ) {
+            return None;
+        }
+    }
+    if op.reads_source_index()
+        && matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+    {
+        return None;
+    }
+    if instruction.has_lock_prefix() {
+        return None;
+    }
+    let repeat = match (instruction.has_rep_prefix(), instruction.has_repne_prefix()) {
+        (false, false) => X86Repeat::None,
+        (true, false) if op.compares() => X86Repeat::WhileEqual,
+        (true, false) => X86Repeat::Count,
+        (false, true) if op.compares() => X86Repeat::WhileNotEqual,
+        _ => return None,
+    };
+    Some(vec![Effect::X86String {
+        op,
+        element_bits,
+        repeat,
+    }])
+}
+
+fn lift_x87(operands: Operands<'_>) -> Option<Vec<Effect>> {
+    let instruction = operands.instruction;
+    match instruction.code() {
+        Code::Fld_m32fp => x87_load(operands, 32),
+        Code::Fld_m64fp => x87_load(operands, 64),
+        Code::Fld_m80fp => x87_load_long_double(operands),
+        Code::Fstp_m32fp => x87_store(operands, 32),
+        Code::Fstp_m64fp => x87_store(operands, 64),
+        Code::Fstp_m80fp => x87_store_long_double(operands),
+        Code::Fild_m16int => x87_integer_load(operands, 16),
+        Code::Fild_m32int => x87_integer_load(operands, 32),
+        Code::Fild_m64int => x87_integer_load(operands, 64),
+        Code::Fistp_m16int => x87_integer_store(operands, 16, false),
+        Code::Fistp_m32int => x87_integer_store(operands, 32, false),
+        Code::Fistp_m64int => x87_integer_store(operands, 64, false),
+        Code::Fisttp_m16int => x87_integer_store(operands, 16, true),
+        Code::Fisttp_m32int => x87_integer_store(operands, 32, true),
+        Code::Fisttp_m64int => x87_integer_store(operands, 64, true),
+        Code::Fadd_m32fp => x87_arithmetic(operands, X86FloatOp::Add, 32),
+        Code::Fadd_m64fp => x87_arithmetic(operands, X86FloatOp::Add, 64),
+        Code::Fsub_m32fp => x87_arithmetic(operands, X86FloatOp::Subtract, 32),
+        Code::Fsub_m64fp => x87_arithmetic(operands, X86FloatOp::Subtract, 64),
+        Code::Fsubr_m32fp => x87_reverse_arithmetic(operands, X86FloatOp::Subtract, 32),
+        Code::Fsubr_m64fp => x87_reverse_arithmetic(operands, X86FloatOp::Subtract, 64),
+        Code::Fmul_m32fp => x87_arithmetic(operands, X86FloatOp::Multiply, 32),
+        Code::Fmul_m64fp => x87_arithmetic(operands, X86FloatOp::Multiply, 64),
+        Code::Fdiv_m32fp => x87_arithmetic(operands, X86FloatOp::Divide, 32),
+        Code::Fdiv_m64fp => x87_arithmetic(operands, X86FloatOp::Divide, 64),
+        Code::Fdivr_m32fp => x87_reverse_arithmetic(operands, X86FloatOp::Divide, 32),
+        Code::Fdivr_m64fp => x87_reverse_arithmetic(operands, X86FloatOp::Divide, 64),
+        Code::Fld_sti if instruction.op0_register() == Register::ST0 => Some(vec![Effect::Nop]),
+        Code::Fstp_sti | Code::Fstp_sti_DFD0 | Code::Fstp_sti_DFD8
+            if instruction.op0_kind() != OpKind::Register
+                || instruction.op0_register() == Register::ST0 =>
+        {
+            Some(vec![Effect::Nop])
+        }
+        _ => None,
+    }
+}
+
+fn lift_integer(operands: Operands<'_>, schema_version: u32) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     use Mnemonic::*;
+    if schema_version >= I386_ABI_IR_SCHEMA_VERSION {
+        match instruction.mnemonic() {
+            Div | Idiv => return lift_divide(operands.instruction),
+            Mul => return lift_wide_multiply(operands.instruction),
+            Imul if instruction.op_count() == 1 => {
+                return lift_wide_multiply(operands.instruction);
+            }
+            Bt | Bts | Btr | Btc | Popcnt | Lzcnt | Tzcnt => {
+                return super::x86_integer_bits::lift(instruction).map(|(_, effects)| effects);
+            }
+            Bswap => {
+                let (status, effects) = super::x86_byte_order::lift(instruction);
+                return (status == LiftStatus::Exact).then_some(effects);
+            }
+            Rol => return x86_core::lift_rotate(instruction, BinaryOp::RotateLeft),
+            Ror => return x86_core::lift_rotate(instruction, BinaryOp::RotateRight),
+            Rcl => return x86_core::lift_rotate_carry(instruction, true),
+            Rcr => return x86_core::lift_rotate_carry(instruction, false),
+            Shld => return x86_core::lift_double_shift(instruction, true),
+            Shrd => return x86_core::lift_double_shift(instruction, false),
+            _ => {}
+        }
+    }
     match instruction.mnemonic() {
         Inc | Dec | Neg | Not => lift_unary(operands),
         Imul => lift_imul(operands),
@@ -200,6 +578,59 @@ fn lift_integer(operands: Operands<'_>) -> Option<Vec<Effect>> {
         | Cmovp | Cmovnp | Cmovl | Cmovge | Cmovle | Cmovg => lift_conditional(operands, false),
         _ => arithmetic::lift(operands),
     }
+}
+
+fn lift_divide(instruction: &Instruction) -> Option<Vec<Effect>> {
+    let bits = match instruction.op0_kind() {
+        OpKind::Register => match instruction.op0_register().size() {
+            1 => 8,
+            2 => 16,
+            4 => 32,
+            _ => return None,
+        },
+        OpKind::Memory => u16::try_from(instruction.memory_size().size().checked_mul(8)?).ok()?,
+        _ => return None,
+    };
+    if !matches!(bits, 8 | 16 | 32) {
+        return None;
+    }
+    let divisor = operands_location(instruction, 0)?;
+    Some(vec![Effect::X86Divide {
+        divisor: read(divisor),
+        bits,
+        signed: instruction.mnemonic() == Mnemonic::Idiv,
+    }])
+}
+
+fn lift_wide_multiply(instruction: &Instruction) -> Option<Vec<Effect>> {
+    let bits = match instruction.op0_kind() {
+        OpKind::Register => match instruction.op0_register().size() {
+            1 => 8,
+            2 => 16,
+            4 => 32,
+            _ => return None,
+        },
+        OpKind::Memory => u16::try_from(instruction.memory_size().size().checked_mul(8)?).ok()?,
+        _ => return None,
+    };
+    if !matches!(bits, 8 | 16 | 32) {
+        return None;
+    }
+    let multiplier = operands_location(instruction, 0)?;
+    Some(vec![Effect::X86WideMultiply {
+        multiplier: read(multiplier),
+        bits,
+        signed: instruction.mnemonic() == Mnemonic::Imul,
+    }])
+}
+
+fn operands_location(instruction: &Instruction, operand: u32) -> Option<Location> {
+    let model_segments = true;
+    Operands {
+        instruction,
+        model_segments,
+    }
+    .location(operand)
 }
 
 fn lift_unary(operands: Operands<'_>) -> Option<Vec<Effect>> {
@@ -863,6 +1294,61 @@ mod tests {
         assert!(matches!(
             branch.effects.as_slice(),
             [Effect::Opaque { reason }] if reason == "branch target is not modeled"
+        ));
+    }
+    #[test]
+    fn x87_memory_loads_and_stores_convert_float_and_double() {
+        // fld dword ptr [ebp-0x10]
+        let load_float = lift_hex_for_schema("d945f0", I386_ABI_IR_SCHEMA_VERSION);
+        assert_eq!(load_float.status, LiftStatus::Exact);
+        assert!(matches!(
+            load_float.effects.as_slice(),
+            [Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::X86FloatConvert {
+                    from_bits: 32,
+                    to_bits: 64,
+                    ..
+                },
+                ..
+            }] if slice.root == "st0"
+        ));
+        // fld qword ptr [ebp-0x10]
+        let load_double = lift_hex_for_schema("dd45f0", I386_ABI_IR_SCHEMA_VERSION);
+        assert_eq!(load_double.status, LiftStatus::Exact);
+        assert!(matches!(
+            load_double.effects.as_slice(),
+            [Effect::Write {
+                destination: Location::Register { slice },
+                value: Value::Read { .. },
+                ..
+            }] if slice.root == "st0"
+        ));
+        // fstp dword ptr [ebp-0x10]
+        let store_float = lift_hex_for_schema("d95df0", I386_ABI_IR_SCHEMA_VERSION);
+        assert_eq!(store_float.status, LiftStatus::Exact);
+        assert!(matches!(
+            store_float.effects.as_slice(),
+            [Effect::Write {
+                destination: Location::Memory { .. },
+                value: Value::X86FloatConvert {
+                    from_bits: 64,
+                    to_bits: 32,
+                    ..
+                },
+                ..
+            }]
+        ));
+        // fstp qword ptr [ebp-0x10]
+        let store_double = lift_hex_for_schema("dd5df0", I386_ABI_IR_SCHEMA_VERSION);
+        assert_eq!(store_double.status, LiftStatus::Exact);
+        assert!(matches!(
+            store_double.effects.as_slice(),
+            [Effect::Write {
+                destination: Location::Memory { .. },
+                value: Value::Read { .. },
+                ..
+            }]
         ));
     }
 }

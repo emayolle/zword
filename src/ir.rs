@@ -122,6 +122,15 @@ pub(crate) const AARCH64_PE_GAPS_IR_SCHEMA_VERSION: u32 = 60;
 /// modeled under `__cdecl`, `__stdcall`, `__fastcall` or `__thiscall` from
 /// the evidence `crate::x86_32_abi` reads (`CallConvention::I386`).
 pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
+
+/// Whether an IR schema names x86 32-bit general registers as whole 32-bit
+/// roots (`eax`, not the low half of `rax`).
+pub(crate) const fn x86_32_register_schema(schema_version: u32) -> bool {
+    matches!(
+        schema_version,
+        I386_IR_SCHEMA_VERSION..=I386_SEGMENT_IR_SCHEMA_VERSION | I386_ABI_IR_SCHEMA_VERSION
+    )
+}
 /// ARM32 register calls (`BLX Rm`), register branches other than returns
 /// (`BX Rm`), Thumb table branches (`TBB`, `TBH`), loads of PC from a jump
 /// table (`LDR PC, [Rn, Rm, LSL #n]`, `LDR PC, [Rn, #imm]`) and 16-bit
@@ -1356,6 +1365,25 @@ pub enum Value {
         bits: u16,
         lane_bits: u16,
     },
+    /// Convert between IEEE binary32 (32 bits) and binary64 (64 bits) bit
+    /// patterns, as the x87 `fld`/`fstp` memory forms do. The value is the
+    /// bit pattern at `from_bits`; the result is at `to_bits`.
+    X86FloatConvert {
+        value: Box<Value>,
+        from_bits: u16,
+        to_bits: u16,
+    },
+    /// The x87 memory forms on st0 (IR schema 49) that have the same
+    /// operation as a scalar SSE instruction: an integer load or store with
+    /// `bits` the integer width, or a binary arithmetic operation on 64-bit
+    /// binary64 bit patterns with `left` the first operand.
+    X87Float {
+        op: X86FloatOp,
+        bits: u16,
+        integer_bits: Option<u16>,
+        left: Option<Box<Value>>,
+        source: Box<Value>,
+    },
     /// Count zero bits before the most significant set bit. Zero yields `bits`.
     CountLeadingZeros {
         value: Box<Value>,
@@ -1389,6 +1417,16 @@ pub enum Value {
         lane_bits: u16,
         amount: u8,
     },
+    /// Shift every lane of a packed value by a runtime count, taken from
+    /// the low bits of `count`. A count at or above `lane_bits` shifts all
+    /// bits out; an arithmetic right shift then fills the lane with its sign.
+    PackedShift {
+        op: BinaryOp,
+        value: Box<Value>,
+        count: Box<Value>,
+        bits: u16,
+        lane_bits: u16,
+    },
     /// Return one unsigned carry bit per byte lane, packed into GE[3:0].
     Arm32Add8Ge {
         left: Box<Value>,
@@ -1413,6 +1451,25 @@ pub enum Value {
     /// least significant bit.
     PackedBinary {
         op: PackedBinaryOp,
+        left: Box<Value>,
+        right: Box<Value>,
+        bits: u16,
+        lane_bits: u16,
+    },
+    /// Narrow two same-width packed sources into one packed result, taking
+    /// the left source's lanes first. `lane_bits` is the result lane width;
+    /// source lanes are twice as wide.
+    PackedPack {
+        op: PackedPackOp,
+        left: Box<Value>,
+        right: Box<Value>,
+        bits: u16,
+        lane_bits: u16,
+    },
+    /// Apply an IEEE floating-point operation or comparison independently to
+    /// each 32- or 64-bit lane of two packed values.
+    PackedFloat {
+        op: PackedFloatOp,
         left: Box<Value>,
         right: Box<Value>,
         bits: u16,
@@ -1562,6 +1619,179 @@ pub enum PackedBinaryOp {
     /// Add adjacent pairs modulo their lane width. The reduced left source
     /// supplies the low output half, and the reduced right source the high half.
     AddPairs,
+    /// For each lane, fill with all ones where the signed left lane is
+    /// greater than the signed right lane, and zero otherwise.
+    CompareGreaterSigned,
+    /// Multiply the low unsigned doubleword of each 64-bit lane into a
+    /// 64-bit result lane (PMULUDQ).
+    MultiplyUnsignedDoubleWord,
+    /// The high half of the unsigned 16-bit products (PMULHUW).
+    MultiplyHighUnsigned,
+    /// The high half of the signed 16-bit products (PMULHW).
+    MultiplyHighSigned,
+}
+
+/// Floating-point operations and comparison predicates of
+/// `Value::PackedFloat`, as the legacy SSE packed and scalar compare forms
+/// define them.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PackedFloatOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    /// MINPS/MINPD: the source lane when either lane is a NaN or both are
+    /// zeros, otherwise the smaller lane.
+    Minimum,
+    /// MAXPS/MAXPD, with `Minimum`'s operand rule.
+    Maximum,
+    /// Ordered equal (CMPPS/CMPPD/CMPSS/CMPSD predicate 0).
+    Equal,
+    /// Ordered less than (predicate 1).
+    Less,
+    /// Ordered less than or equal (predicate 2).
+    LessEqual,
+    /// Unordered (predicate 3): either lane is a NaN.
+    Unordered,
+    /// Not equal or unordered (predicate 4).
+    NotEqual,
+    /// Not less than or unordered (predicate 5).
+    NotLess,
+    /// Not less than or equal or unordered (predicate 6).
+    NotLessEqual,
+    /// Ordered (predicate 7): neither lane is a NaN.
+    Ordered,
+}
+
+impl PackedFloatOp {
+    pub(crate) const fn from_predicate(predicate: u8) -> Option<Self> {
+        Some(match predicate & 7 {
+            0 => Self::Equal,
+            1 => Self::Less,
+            2 => Self::LessEqual,
+            3 => Self::Unordered,
+            4 => Self::NotEqual,
+            5 => Self::NotLess,
+            6 => Self::NotLessEqual,
+            _ => Self::Ordered,
+        })
+    }
+
+    pub(crate) const fn supports_widths(self, bits: u16, lane_bits: u16) -> bool {
+        matches!(lane_bits, 32 | 64) && matches!(bits, 32 | 64 | 128) && bits % lane_bits == 0
+    }
+}
+
+/// Evaluate a `Value::PackedFloat` operation or comparison on two packed
+/// operands, or `None` when the shape or operation is not supported.
+pub(crate) fn packed_float_eval(
+    op: PackedFloatOp,
+    left: u128,
+    right: u128,
+    bits: u16,
+    lane_bits: u16,
+) -> Option<u128> {
+    if !op.supports_widths(bits, lane_bits) {
+        return None;
+    }
+    let lane_mask = if lane_bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << lane_bits) - 1
+    };
+    let width_mask = if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    };
+    let mut out = 0u128;
+    for index in 0..(bits / lane_bits) {
+        let a = (left >> (index * lane_bits)) & lane_mask;
+        let b = (right >> (index * lane_bits)) & lane_mask;
+        let result = if lane_bits == 32 {
+            packed_float_lane32(op, a as u32, b as u32)
+        } else {
+            packed_float_lane64(op, a as u64, b as u64)
+        } & lane_mask;
+        out |= result << (index * lane_bits);
+    }
+    Some(out & width_mask)
+}
+
+fn packed_float_lane32(op: PackedFloatOp, a: u32, b: u32) -> u128 {
+    let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+    let mask = u128::from(u32::MAX);
+    let compare = |yes: bool| if yes { mask } else { 0 };
+    match op {
+        PackedFloatOp::Add => u128::from((x + y).to_bits()),
+        PackedFloatOp::Subtract => u128::from((x - y).to_bits()),
+        PackedFloatOp::Multiply => u128::from((x * y).to_bits()),
+        PackedFloatOp::Divide => u128::from((x / y).to_bits()),
+        PackedFloatOp::Minimum => u128::from(if x < y { a } else { b }),
+        PackedFloatOp::Maximum => u128::from(if x > y { a } else { b }),
+        PackedFloatOp::Equal => compare(x == y),
+        PackedFloatOp::Less => compare(x < y),
+        PackedFloatOp::LessEqual => compare(x <= y),
+        PackedFloatOp::Unordered => compare(x.is_nan() || y.is_nan()),
+        PackedFloatOp::NotEqual => compare(!(x == y)),
+        PackedFloatOp::NotLess => compare(!(x < y)),
+        PackedFloatOp::NotLessEqual => compare(!(x <= y)),
+        PackedFloatOp::Ordered => compare(!(x.is_nan() || y.is_nan())),
+    }
+}
+
+fn packed_float_lane64(op: PackedFloatOp, a: u64, b: u64) -> u128 {
+    let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+    let mask = u128::from(u64::MAX);
+    let compare = |yes: bool| if yes { mask } else { 0 };
+    match op {
+        PackedFloatOp::Add => u128::from((x + y).to_bits()),
+        PackedFloatOp::Subtract => u128::from((x - y).to_bits()),
+        PackedFloatOp::Multiply => u128::from((x * y).to_bits()),
+        PackedFloatOp::Divide => u128::from((x / y).to_bits()),
+        PackedFloatOp::Minimum => u128::from(if x < y { a } else { b }),
+        PackedFloatOp::Maximum => u128::from(if x > y { a } else { b }),
+        PackedFloatOp::Equal => compare(x == y),
+        PackedFloatOp::Less => compare(x < y),
+        PackedFloatOp::LessEqual => compare(x <= y),
+        PackedFloatOp::Unordered => compare(x.is_nan() || y.is_nan()),
+        PackedFloatOp::NotEqual => compare(!(x == y)),
+        PackedFloatOp::NotLess => compare(!(x < y)),
+        PackedFloatOp::NotLessEqual => compare(!(x <= y)),
+        PackedFloatOp::Ordered => compare(!(x.is_nan() || y.is_nan())),
+    }
+}
+
+/// Saturating narrowing operations of `Value::PackedPack`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PackedPackOp {
+    /// Clamp each source lane to the output lane's unsigned range.
+    UnsignedSaturate,
+    /// Clamp each source lane to the output lane's signed range.
+    SignedSaturate,
+}
+
+impl PackedPackOp {
+    pub(crate) const fn supports_widths(self, bits: u16, lane_bits: u16) -> bool {
+        bits == 128
+            && match self {
+                Self::UnsignedSaturate => matches!(lane_bits, 8 | 16),
+                Self::SignedSaturate => matches!(lane_bits, 8 | 16),
+            }
+    }
+}
+
+/// Whether a `Value::PackedShift` shape is supported: a shift operator on
+/// a packed vector with lanes that fit in it.
+pub(crate) const fn packed_shift_supports_widths(op: BinaryOp, bits: u16, lane_bits: u16) -> bool {
+    matches!(
+        op,
+        BinaryOp::ShiftLeft | BinaryOp::ShiftRight | BinaryOp::ShiftArithmeticRight
+    ) && matches!(bits, 64 | 128)
+        && matches!(lane_bits, 8 | 16 | 32 | 64)
+        && lane_bits <= bits
 }
 
 impl PackedBinaryOp {
@@ -1573,6 +1803,9 @@ impl PackedBinaryOp {
             }
             Self::Add if bits == 32 => lane_bits == 8,
             Self::CompareEqual | Self::AddPairs => vector && lane_bits < bits,
+            Self::CompareGreaterSigned => vector && matches!(lane_bits, 8 | 16 | 32 | 64),
+            Self::MultiplyUnsignedDoubleWord => bits == 128 && lane_bits == 64,
+            Self::MultiplyHighUnsigned | Self::MultiplyHighSigned => vector && lane_bits == 16,
             _ => vector,
         }
     }
@@ -2323,11 +2556,13 @@ impl CallConvention {
                             .is_ok_and(|number| number <= 29 && number != 25 && number != 27)
                     })
             }
-            // Every 32-bit Windows convention: EBX, ESI, EDI, EBP and ESP
-            // are callee-saved ("Argument passing and naming conventions",
-            // Microsoft Learn). ESP is preserved up to the bytes a callee
-            // pops, which the call instruction writes explicitly.
-            Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp"),
+            // Every 32-bit convention: EBX, ESI, EDI, EBP and ESP are
+            // callee-saved ("Argument passing and naming conventions",
+            // Microsoft Learn; System V i386 psABI). ESP is preserved up to
+            // the bytes a callee pops, which the call instruction writes
+            // explicitly. The MXCSR control fields are callee-saved as on
+            // x86-64; its status flags (`mxcsr_status`) are not.
+            Self::I386(_) => matches!(root, "esp" | "ebx" | "esi" | "edi" | "ebp" | "mxcsr"),
             // AAPCS32 6.1.1: r4-r8, r10, r11 and SP are callee-saved, and r9
             // too unless the platform reserves it (then no callee changes
             // it either); 6.1.2.1: d8-d15 (s16-s31) are callee-saved.
@@ -5128,7 +5363,10 @@ fn lift_function_with_layers(
                         // space.
                         x86_16_ir::lift_record(record, schema_version)
                     } else if graph.architecture == "i386"
-                        && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT)
+                        && matches!(
+                            graph.format.as_str(),
+                            "elf" | "pe" | "macho" | crate::xbe::FORMAT
+                        )
                         && schema_version >= I386_IR_SCHEMA_VERSION
                     {
                         let mut lifted =
@@ -5507,7 +5745,10 @@ fn read_graph_has_x86_leavew(graph: &FunctionGraph, schema_version: u32) -> bool
         "x86_64" if schema_version >= X86_CORE_IR_SCHEMA_VERSION => 64,
         "i386"
             if schema_version >= I386_IR_SCHEMA_VERSION
-                && matches!(graph.format.as_str(), "elf" | "pe" | crate::xbe::FORMAT) =>
+                && matches!(
+                    graph.format.as_str(),
+                    "elf" | "pe" | "macho" | crate::xbe::FORMAT
+                ) =>
         {
             32
         }
@@ -6496,7 +6737,7 @@ fn operand_location_with(
     address: fn(&Instruction, bool) -> Option<EffectiveAddress>,
 ) -> Option<Location> {
     match instruction.op_kind(operand) {
-        OpKind::Register => register_slice(instruction.op_register(operand))
+        OpKind::Register => register_slice_for(instruction, instruction.op_register(operand))
             .map(|slice| Location::Register { slice }),
         OpKind::Memory => {
             let bits = instruction.memory_size().size().checked_mul(8)?;
@@ -6588,11 +6829,11 @@ fn decode_address(
     }
     let base = match instruction.memory_base() {
         Register::None => None,
-        register => Some(register_slice(register)?),
+        register => Some(register_slice_for(instruction, register)?),
     };
     let index = match instruction.memory_index() {
         Register::None => None,
-        register => Some(register_slice(register)?),
+        register => Some(register_slice_for(instruction, register)?),
     };
     if absolute_addresses && base.is_none() && index.is_none() {
         // iced-x86 reports the decoded address width for a displacement-only
@@ -6626,6 +6867,45 @@ fn decode_address(
         address_bits,
         absolute: None,
     }))
+}
+
+/// The register slice of `register` for an instruction in its own code
+/// size. A 32-bit instruction's GPR is the whole 32-bit root (`eax`, not
+/// the low half of `rax`).
+pub(crate) fn register_slice_for(
+    instruction: &Instruction,
+    register: Register,
+) -> Option<RegisterSlice> {
+    if instruction.code_size() == iced_x86::CodeSize::Code32 && register.is_gpr() {
+        let root = match register.full_register32() {
+            Register::EAX => "eax",
+            Register::ECX => "ecx",
+            Register::EDX => "edx",
+            Register::EBX => "ebx",
+            Register::ESP => "esp",
+            Register::EBP => "ebp",
+            Register::ESI => "esi",
+            Register::EDI => "edi",
+            _ => return None,
+        };
+        let bits = (register.size() * 8) as u8;
+        if !matches!(bits, 8 | 16 | 32) {
+            return None;
+        }
+        return Some(RegisterSlice {
+            root: root.into(),
+            low_bit: if matches!(
+                register,
+                Register::AH | Register::CH | Register::DH | Register::BH
+            ) {
+                8
+            } else {
+                0
+            },
+            bits,
+        });
+    }
+    register_slice(register)
 }
 
 fn register_slice(register: Register) -> Option<RegisterSlice> {

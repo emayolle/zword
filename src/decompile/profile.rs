@@ -3632,15 +3632,19 @@ pub(crate) fn i386_abi() -> &'static SemanticProfile {
     &BASE_ROWS[(I386_ABI_PROFILE - NATIVE_HIR_PROFILE) as usize]
 }
 
-/// Row 79 for a PE i386 graph that selected the plain native row;
+/// Row 79 for a PE or Mach-O i386 graph that selected the plain native row;
 /// otherwise the profile itself, so any other function keeps the bytes of
 /// its earlier profile. IR schema 49 lifts everything the native row's
-/// schema does, and models the calls of PE i386 graphs only.
+/// schema does, and models the calls of 32-bit x86 graphs: PE under the
+/// conventions its code shows, Darwin Mach-O under its caller-clean ABI.
 pub(crate) fn with_i386_abi(
     base: &'static SemanticProfile,
     graph: &crate::analysis::FunctionGraph,
 ) -> &'static SemanticProfile {
-    if base == native() && graph.format == "pe" && graph.architecture == "i386" {
+    if base == native()
+        && matches!(graph.format.as_str(), "pe" | "macho")
+        && graph.architecture == "i386"
+    {
         i386_abi()
     } else {
         base

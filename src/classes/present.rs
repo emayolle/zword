@@ -172,7 +172,7 @@ fn call_row(model: &ClassModel, index: &FunctionIndex, call: &VirtualCall) -> Va
         "site": hex(call.site),
         "class": class,
         "slot": call.slot,
-        "vtable_offset": hex(8 * call.slot as u64),
+        "vtable_offset": hex(model.word() as u64 * call.slot as u64),
         "name": name,
         "basis": call.basis.name(),
         "dynamic": call.basis.dynamic(),
@@ -1625,6 +1625,7 @@ fn virtual_layer(
     };
     let by_site: BTreeMap<u64, &RecordedCall> =
         record.calls.iter().map(|call| (call.site, call)).collect();
+    let word = super::latest_model(session.binary_id).map_or(8, |model| model.word()) as u64;
     let mut rows = Vec::new();
     let mut shown = BTreeSet::new();
     let mut substitutions = 0usize;
@@ -1640,7 +1641,7 @@ fn virtual_layer(
                 continue;
             };
             let name = &call.name;
-            match replace_callee(text, 8 * call.slot as u64, name) {
+            match replace_callee(text, word * call.slot as u64, name) {
                 Some(replaced) => *text = replaced,
                 None => {
                     if !text.contains("// virtual: ") {

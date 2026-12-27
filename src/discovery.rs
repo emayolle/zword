@@ -1591,6 +1591,9 @@ fn discover_core(
         && (image.fileset_header_range().is_none() || state.candidates.is_empty())
     {
         for range in &ranges {
+            if image.info.format == "macho" && range.start == 0 {
+                continue;
+            }
             if !state.decoded.is_start(range.start) {
                 state.candidate(
                     range.start,
@@ -2519,9 +2522,13 @@ impl Traversal<'_> {
                         sources.push(cursor);
                     }
                 }
+                let x86_call_next = matches!(
+                    isa,
+                    InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16
+                );
                 let direct_target = instruction
                     .direct_target(cursor)
-                    .filter(|target| Some(*target) != slot);
+                    .filter(|target| Some(*target) != slot && !(x86_call_next && *target == next));
                 let discovery_flow = if instruction.is_r5900_conditional_call() {
                     FlowControl::Call
                 } else {

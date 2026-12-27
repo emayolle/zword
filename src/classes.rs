@@ -235,7 +235,7 @@ impl ClassModel {
     /// Bytes of a pointer, and so of a vtable slot: 4 in a PE32 i386
     /// image, 8 otherwise.
     pub fn word(&self) -> u64 {
-        if self.format == "pe" && self.architecture == "i386" {
+        if (self.format == "pe" || self.format == "macho") && self.architecture == "i386" {
             4
         } else {
             8
@@ -446,7 +446,9 @@ impl Data {
             bound: HashMap::new(),
             defined: HashMap::new(),
             fixups: None,
-            word: if image.info.format == "pe" && image.info.architecture == "i386" {
+            word: if (image.info.format == "pe" || image.info.format == "macho")
+                && image.info.architecture == "i386"
+            {
                 4
             } else {
                 8
@@ -898,6 +900,7 @@ fn elf_symbol_relocations(
 }
 
 /// Names of the index, read once: data symbols, imports, functions.
+#[derive(Default)]
 pub(crate) struct Symbols {
     /// Data names by address.
     pub data: HashMap<u64, Vec<String>>,
@@ -950,25 +953,83 @@ impl Symbols {
     }
 }
 
+/// The RTTI-derived class model of an image for graph analysis, and the
+/// function symbols it was built with.
+pub(crate) struct AnalysisClasses {
+    pub model: ClassModel,
+    pub symbols: std::collections::HashMap<u64, String>,
+}
+
+/// Build a Mach-O i386 class model from the image's RTTI and symbol table
+/// alone. It is used by graph analysis, which has no function index; a
+/// model with any reported incompleteness is refused rather than trusted
+/// for devirtualization.
+pub(crate) fn analysis_model(image: &Image) -> Option<Arc<AnalysisClasses>> {
+    const MAX_SYMBOLS: usize = 250_000;
+    if image.info.format != "macho" || image.info.architecture != "i386" {
+        return None;
+    }
+    let (rows, truncated) = image.macho_symbol_rows(MAX_SYMBOLS).ok()??;
+    if truncated {
+        return None;
+    }
+    let mut symbols = Symbols::default();
+    let mut functions = std::collections::HashMap::new();
+    for (address, raw, code) in rows {
+        let text = raw.strip_prefix('_').unwrap_or(&raw).to_owned();
+        if code {
+            if !functions.contains_key(&address) {
+                functions.insert(address, text.clone());
+            }
+            symbols.functions.push((address, text));
+        } else {
+            let row = symbols.data.entry(address).or_default();
+            if row.len() < 4 {
+                row.push(text);
+            }
+        }
+    }
+    if symbols.functions.is_empty() && symbols.data.is_empty() {
+        return None;
+    }
+    let model = build_from_symbols(image, &symbols, None);
+    if model.unsupported.is_some() || model.partial() || model.classes.is_empty() {
+        return None;
+    }
+    Some(Arc::new(AnalysisClasses {
+        model,
+        symbols: functions,
+    }))
+}
+
 /// Build the model of `image`. `index` gives symbol and import names;
 /// `refs`, when given, gives the code that stores vtable addresses
 /// (constructors, destructors, vtables without RTTI).
 pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> ClassModel {
+    let symbols = Symbols::read(index, image.info.format == "macho");
+    build_from_symbols(image, &symbols, refs.map(|refs| (refs, index)))
+}
+
+fn build_from_symbols(
+    image: &Image,
+    symbols: &Symbols,
+    stores_input: Option<(&QuickRefs, &FunctionIndex)>,
+) -> ClassModel {
     let mut model = ClassModel::empty(image);
     let supported = matches!(
         (image.info.format.as_str(), image.info.architecture.as_str()),
-        ("pe" | "elf" | "macho", "x86_64") | ("elf" | "macho", "aarch64") | ("pe", "i386")
+        ("pe" | "elf" | "macho", "x86_64")
+            | ("elf" | "macho", "aarch64")
+            | ("pe" | "macho", "i386")
     );
     if !supported {
         model.unsupported = Some(format!(
-            "C++ RTTI is read from PE (x86-64, i386), ELF and Mach-O (x86-64, AArch64) images; \
+            "C++ RTTI is read from PE (x86-64, i386), ELF and Mach-O (x86-64, i386, AArch64) images; \
              this is {} {}",
             image.info.format, image.info.architecture
         ));
         return model;
     }
-    let macho = image.info.format == "macho";
-    let symbols = Symbols::read(index, macho);
     // What decoding the image's C++ names may cost this model in all.
     let names = itanium::Names::new();
     let mut data = Data::read(image);
@@ -1009,23 +1070,50 @@ pub fn build(image: &Image, index: &FunctionIndex, refs: Option<&QuickRefs>) -> 
             }
         }
         if model.classes.is_empty() {
-            itanium::mingw_pseudo_relocations(&mut data, &symbols, base.unwrap_or(0));
+            itanium::mingw_pseudo_relocations(&mut data, symbols, base.unwrap_or(0));
             model.vtables.clear();
-            itanium::read(image, &data, &symbols, &mut model, &names);
+            itanium::read(image, &data, symbols, &mut model, &names);
         }
     } else {
-        itanium::read(image, &data, &symbols, &mut model, &names);
+        itanium::read(image, &data, symbols, &mut model, &names);
     }
     model.finish();
-    itanium::symbol_members(&symbols, &mut model, &names);
+    itanium::symbol_members(symbols, &mut model, &names);
     if names.limited() {
         model.reason(itanium::Names::LIMITED);
     }
-    if let Some(refs) = refs {
+    if let Some((refs, index)) = stores_input {
         stores(image, &data, refs, index, &mut model);
         model.finish();
     }
     model
+}
+
+impl ClassModel {
+    /// The single code address slot `slot` of the primary vtable of `class`
+    /// resolves to when every class derived from it in the image has the
+    /// same slot value. `None` when the model is incomplete, the class has
+    /// no primary table, or any derived class differs.
+    pub(crate) fn devirtualized_target(&self, class: usize, slot: usize) -> Option<u64> {
+        if self.partial() || self.unsupported.is_some() {
+            return None;
+        }
+        let table = self.vtable_of(class, 0)?;
+        let Some(SlotTarget::Code(target)) = table.slots.get(slot) else {
+            return None;
+        };
+        let target = *target;
+        for derived in self.descendants(class, 4096) {
+            let Some(table) = self.vtable_of(derived, 0) else {
+                return None;
+            };
+            match table.slots.get(slot) {
+                Some(SlotTarget::Code(address)) if *address == target => {}
+                _ => return None,
+            }
+        }
+        Some(target)
+    }
 }
 
 /// Code that writes vtable addresses: constructors and destructors of the

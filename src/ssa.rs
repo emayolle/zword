@@ -1680,6 +1680,8 @@ fn value_reads_each<'a>(
             },
             // IR schema 47, which the legacy SSA never reads.
             Value::Aarch64Intrinsic { .. } => return Err(SsaIssue::SourceSchema),
+            // IR schema 49 x87 st0 form, which the legacy SSA never reads.
+            Value::X87Float { .. } => return Err(SsaIssue::SourceSchema),
             Value::ReadMemoryLanes {
                 address,
                 bits,
@@ -1693,6 +1695,16 @@ fn value_reads_each<'a>(
             }
             Value::Address { address, .. } => address_reads_each(address, each),
             Value::Extend { value, .. } | Value::ByteSwap { value, .. } => pending.push(value),
+            Value::X86FloatConvert {
+                value,
+                from_bits,
+                to_bits,
+            } => {
+                if !matches!((*from_bits, *to_bits), (32, 64) | (64, 32)) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.push(value);
+            }
             Value::CountLeadingZeros { value, bits } => {
                 if !matches!(bits, 8 | 16 | 32 | 64) {
                     return Err(SsaIssue::SourceSchema);
@@ -1737,6 +1749,21 @@ fn value_reads_each<'a>(
                 }
                 pending.push(value);
             }
+            Value::PackedShift {
+                op,
+                value,
+                count,
+                bits,
+                lane_bits,
+            } => {
+                if !crate::ir::packed_shift_supports_widths(*op, *bits, *lane_bits)
+                    || direct_value_bits(value) != Some(*bits)
+                    || direct_value_bits(count).is_none_or(|width| !(1..=128).contains(&width))
+                {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend([value.as_ref(), count.as_ref()]);
+            }
             Value::Binary { left, right, .. } | Value::Arm32Add8Ge { left, right } => {
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
@@ -1757,6 +1784,30 @@ fn value_reads_each<'a>(
                 }
             }
             Value::PackedBinary {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                if !op.supports_widths(*bits, *lane_bits) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend([left.as_ref(), right.as_ref()]);
+            }
+            Value::PackedPack {
+                op,
+                left,
+                right,
+                bits,
+                lane_bits,
+            } => {
+                if !op.supports_widths(*bits, *lane_bits) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend([left.as_ref(), right.as_ref()]);
+            }
+            Value::PackedFloat {
                 op,
                 left,
                 right,
