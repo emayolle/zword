@@ -3552,7 +3552,9 @@ fn analyze_whole_function(
     let intel_macho_tables = reads_intel_macho_tables(image, profile);
     // PE i386 code has a profile of its own for what only `Current` does.
     let i386_calls = match profile {
-        AnalysisProfile::Current => AnalysisProfile::I386Outputs025,
+        // The 0.2.6 additions of `I386Outputs025` are PE-only; Mach-O i386
+        // keeps the caller-cleanup profile that carries its current rules.
+        AnalysisProfile::Current if image.info.format != "macho" => AnalysisProfile::I386Outputs025,
         _ => AnalysisProfile::I386CallerCleanup,
     };
     // Nor does any other follow i386 jump tables. `I386Outputs025` goes on
@@ -4166,6 +4168,7 @@ pub(crate) fn knows_own_address_reads(format: &str, architecture: &str) -> bool 
     matches!(
         (format, architecture),
         ("elf" | "pe", "x86_64")
+            | ("macho", "i386")
             | (
                 "elf",
                 "i386" | crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE
@@ -6520,6 +6523,10 @@ fn infer_dispatches(
         ("elf", crate::riscv::RV64_ARCHITECTURE | crate::riscv::RV32_ARCHITECTURE) => {
             crate::riscv_jump_table::infer_all(image, graph)
         }
+        (crate::gba::FORMAT, _) => crate::gba_flow::infer_all(image, graph),
+        ("elf" | "pe", "i386") if i386_table_scope::active() => {
+            crate::i386_jump_table::infer_all(image, graph, finished)
+        }
         ("macho", "i386") if crate::x86_32_abi::current_i386() => {
             crate::x86_32_abi::infer_i386_dispatches(image, graph)
         }
@@ -6613,8 +6620,12 @@ fn record_reads_own_address(image: &Image, record: &InstructionRecord, target: u
 /// reads its own address, in an analysis that takes such a call for what it
 /// is ([`call_cycles`]).
 fn called_function(image: &Image, isa: InstructionSet, record: &InstructionRecord) -> Option<u64> {
-    direct_record_target(isa, record)
-        .filter(|&target| !record_reads_own_address(image, record, target))
+    direct_record_target(isa, record).filter(|&target| {
+        !record_reads_own_address(image, record, target)
+            && !(image.info.format == "macho"
+                && isa == InstructionSet::X86_32
+                && record.address.checked_add(u64::from(record.size)) == Some(target))
+    })
 }
 
 /// Whether the function that the direct call `record` enters runs in the
@@ -6809,16 +6820,9 @@ fn noreturn_calls_by(
             }
             let evidence = match record.flow.as_str() {
                 "call" => {
-                    direct_record_target(isa, record).and_then(|target| {
-                        if matches!(
-                            isa,
-                            InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16
-                        ) && address.checked_add(u64::from(record.size)) == Some(target)
-                        {
-                            // `call $+5` pushes its own address; it is not a call.
-                            return None;
-                        }
-                        if let Some(reason) = exiting_error_call(image, block, index, target, isa)
+                    called_function(image, isa, record).and_then(|target| {
+                        if let Some(reason) =
+                            exiting_error::reason(image, graph, block, index, target, isa)
                         {
                             return Some((
                                 format!(
@@ -6990,7 +6994,7 @@ fn noreturn_target(
         return None;
     }
     proves_no_return(image, target, isa, depth - 1).map(|proof| {
-        let (reason, needs_call_site) = proof_evidence(proof);
+        let (reason, needs_call_site) = proof_evidence(image, proof);
         // Mach-O i386 C code has no Go-style resumption through a saved
         // return address: a closed proof ends the caller's fallthrough.
         let needs_call_site =
@@ -7732,6 +7736,13 @@ fn read_stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64
                 && instruction.is_ip_rel_memory_operand())
             .then(|| instruction.ip_rel_memory_address())?
         }
+        InstructionSet::X86_32 if pe_import_calls::pe32_ends::active() => {
+            pe_import_calls::x86_32_thunk_slot(target, bytes)?
+        }
+        // Nor does an i386 graph of such a plan.
+        InstructionSet::X86_32 if settles_i386_calls(image) => {
+            crate::i386_plt::stub_slot(bytes, image.loader_got())?
+        }
         InstructionSet::X86_32
             if image.info.format == "macho" && crate::x86_32_abi::current_i386() =>
         {
@@ -7745,6 +7756,9 @@ fn read_stub_slot(image: &Image, target: u64, isa: InstructionSet) -> Option<u64
                 && instruction.segment_prefix() == iced_x86::Register::None
                 && instruction.memory_displ_size() == 4)
                 .then(|| u64::from(instruction.memory_displacement32()))?
+        }
+        InstructionSet::Riscv(xlen) if settles_later_elf_calls(image) => {
+            crate::riscv::plt_entry_slot(xlen, target, bytes)?
         }
         InstructionSet::Aarch64 => {
             let word = |index: usize| {

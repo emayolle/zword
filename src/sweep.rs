@@ -987,6 +987,8 @@ fn is_sealed_profile(name: &str) -> bool {
             | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
             | COFF_X64_OBJECT_SWEEP_PROFILE
             | MACHO_X64_DISPATCH_SWEEP_PROFILE
+            | VITA_SWEEP_PROFILE
+            | RAW_AARCH64_SWEEP_PROFILE
             | MACHO_I386_SWEEP_PROFILE
             | MACHO_VIEW_SWEEP_PROFILE
             | MACHO_SLICE_SWEEP_PROFILE
@@ -1330,6 +1332,8 @@ impl Manifest {
                     | PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE
                     | COFF_X64_OBJECT_SWEEP_PROFILE
                     | MACHO_X64_DISPATCH_SWEEP_PROFILE
+                    | VITA_SWEEP_PROFILE
+                    | RAW_AARCH64_SWEEP_PROFILE
                     | MACHO_I386_SWEEP_PROFILE
                     | MACHO_VIEW_SWEEP_PROFILE
                     | MACHO_SLICE_SWEEP_PROFILE
@@ -5963,6 +5967,9 @@ fn prepare_earlier_sweep_without_snapshot(
         profile(PE_AARCH64_FLOAT_CHECKS_SWEEP_PROFILE),
         profile(COFF_X64_OBJECT_SWEEP_PROFILE),
         profile(MACHO_X64_DISPATCH_SWEEP_PROFILE),
+        profile(GBA_SWEEP_PROFILE),
+        profile(VITA_SWEEP_PROFILE),
+        profile(RAW_AARCH64_SWEEP_PROFILE),
         profile(MACHO_I386_SWEEP_PROFILE),
         profile(RAW_ARM32_INDIRECT_SWEEP_PROFILE),
         profile(RAW_ARM32_TABLES_SWEEP_PROFILE),
@@ -6458,7 +6465,9 @@ fn snapshot_sweep_profile_for_id(
     path: &Path,
     binary_id: &str,
 ) -> Result<(&'static str, bool, SnapshotCpu)> {
-    use object::macho::{CPU_TYPE_X86, CPU_TYPE_X86_64, MH_EXECUTE, MH_MAGIC, MH_MAGIC_64};
+    use object::macho::{
+        CPU_TYPE_ARM64_32, CPU_TYPE_X86, CPU_TYPE_X86_64, MH_EXECUTE, MH_MAGIC, MH_MAGIC_64,
+    };
     let ordinary = |name| Ok((name, false, SnapshotCpu::Other));
     let x86 = |name| {
         let mode = if matches!(
@@ -8513,6 +8522,12 @@ impl SweepRunner {
                 AnalysisProfile::I386Abi
             }
             Some(PE_I386_RET_SWEEP_PROFILE) => AnalysisProfile::I386Returns,
+            // v188 with semantic bit 60 is what one-function commands use.
+            Some(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE)
+                if made_with_outputs_025(manifest.profile.as_ref()) =>
+            {
+                AnalysisProfile::Current
+            }
             Some(PE_I386_CALLER_CLEANUP_SWEEP_PROFILE | MACHO_I386_SWEEP_PROFILE) => {
                 AnalysisProfile::I386CallerCleanup
             }

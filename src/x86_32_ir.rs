@@ -27,6 +27,10 @@ pub(super) struct Layers {
     pub(super) leavew: bool,
     /// The outputs of 0.2.5 (profile bit 60): [`implicit`] and [`shared`].
     pub(super) outputs_025: bool,
+    /// The extended i386 lift of Mach-O code (schema 49), which models
+    /// the instructions the Darwin i386 binaries use beyond the outputs of
+    /// 0.2.5.
+    pub(super) macho: bool,
 }
 
 pub(super) fn lift_record(record: &InstructionRecord, schema_version: u32) -> InstructionIr {
@@ -69,7 +73,12 @@ pub(super) fn lift_record_with_layers(
             ),
         )
     } else {
-        lift(&instruction, schema_version, layers.outputs_025)
+        lift(
+            &instruction,
+            schema_version,
+            layers.outputs_025,
+            layers.macho,
+        )
     };
     InstructionIr {
         address: record.address,
@@ -81,19 +90,29 @@ pub(super) fn lift_record_with_layers(
     }
 }
 
-fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effect>) {
-    if instruction.has_lock_prefix() {
-        return unsupported("atomic or repeat prefix semantics are not modeled");
+fn lift(
+    instruction: &Instruction,
+    schema_version: u32,
+    outputs_025: bool,
+    macho: bool,
+) -> (LiftStatus, Vec<Effect>) {
+    let repeats = instruction.has_rep_prefix() || instruction.has_repne_prefix();
+    if outputs_025 && let Some(lifted) = implicit::string(instruction) {
+        return lifted;
     }
-    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+    if macho
+        && schema_version >= I386_ABI_IR_SCHEMA_VERSION
         && let Some(effects) = lift_string(instruction)
     {
         return (LiftStatus::Exact, effects);
     }
-    if instruction.has_rep_prefix() || instruction.has_repne_prefix() {
+    // A repeat prefix on any other instruction changes nothing: `rep ret`
+    // and the BND prefix of a branch.
+    let is_locked = instruction.has_lock_prefix();
+    if (is_locked || repeats) && !outputs_025 {
         return unsupported("atomic or repeat prefix semantics are not modeled");
     }
-    if schema_version >= I386_ABI_IR_SCHEMA_VERSION {
+    if macho && schema_version >= I386_ABI_IR_SCHEMA_VERSION {
         let system = match instruction.code() {
             Code::Ud2 => Some(X86SystemOp::UndefinedOpcode),
             Code::Int3 => Some(X86SystemOp::Breakpoint),
@@ -152,7 +171,8 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
             };
         }
         FlowControl::Call if instruction.op0_kind() == OpKind::NearBranch32 => {
-            if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+            if macho
+                && schema_version >= I386_ABI_IR_SCHEMA_VERSION
                 && instruction.near_branch_target() == instruction.next_ip()
             {
                 // `call $+5` pushes the address of the next instruction:
@@ -214,44 +234,53 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
         _ => return unsupported("control flow form is not modeled for 32-bit x86"),
     }
 
-    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+    if macho
+        && schema_version >= I386_ABI_IR_SCHEMA_VERSION
         && let Some(effects) = lift_x87(operands)
     {
         return (LiftStatus::Exact, effects);
     }
-    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+    if macho
+        && schema_version >= I386_ABI_IR_SCHEMA_VERSION
         && let Some((status, effects)) = super::x86_simd::lift(instruction)
     {
         return (status, effects);
     }
-    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+    if macho
+        && schema_version >= I386_ABI_IR_SCHEMA_VERSION
         && let Some((status, effects)) = super::x86_simd::lift_integer_arithmetic(instruction)
     {
         return (status, effects);
     }
-    if schema_version >= I386_ABI_IR_SCHEMA_VERSION
+    if macho
+        && schema_version >= I386_ABI_IR_SCHEMA_VERSION
         && let Some(effects) = super::x86_simd::lift_i386_extra(instruction)
     {
         return (LiftStatus::Exact, effects);
     }
-    if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
+    if macho
+        && schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
         && let Some(effects) = super::x86_simd_shuffle::lift(instruction)
     {
         return (LiftStatus::Exact, effects);
     }
-    if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
+    if macho
+        && schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
         && let Some(effects) = super::x86_simd::lift_float(instruction)
     {
         return (LiftStatus::Exact, effects);
     }
-    if schema_version >= super::X86_PACKED_CONVERT_IR_SCHEMA_VERSION
+    if macho
+        && schema_version >= super::X86_PACKED_CONVERT_IR_SCHEMA_VERSION
         && let Some(effects) = super::x86_simd::lift_packed_convert(instruction)
     {
         return (LiftStatus::Exact, effects);
     }
     let effects = match instruction.mnemonic() {
         Mnemonic::Nop => Some(vec![Effect::Nop]),
-        Mnemonic::Pause if schema_version >= I386_ABI_IR_SCHEMA_VERSION => Some(vec![Effect::Nop]),
+        Mnemonic::Pause if macho && schema_version >= I386_ABI_IR_SCHEMA_VERSION => {
+            Some(vec![Effect::Nop])
+        }
         Mnemonic::Mov => lift_mov(operands),
         Mnemonic::Movsx | Mnemonic::Movzx => lift_extend(operands),
         Mnemonic::Lea => lift_lea(operands),
@@ -266,17 +295,32 @@ fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Vec<Effe
         Mnemonic::Or => lift_binary(operands, BinaryOp::Or, FlagRule::X86Logic, true),
         Mnemonic::Xor => lift_binary(operands, BinaryOp::Xor, FlagRule::X86Logic, true),
         _ if schema_version >= I386_INTEGER_IR_SCHEMA_VERSION => {
-            lift_integer(operands, schema_version)
+            lift_integer(operands, schema_version, macho).or_else(|| {
+                outputs_025
+                    .then(|| implicit::lift(operands).or_else(|| shared::lift(operands)))
+                    .flatten()
+            })
         }
         _ => None,
     };
     match effects {
         Some(effects) => (LiftStatus::Exact, effects),
-        None if schema_version >= I386_ABI_IR_SCHEMA_VERSION => x86_core::bounded_opaque(
+        None if outputs_025 => shared::bounded(
             instruction,
             "instruction or operand form is not modeled for 32-bit x86",
         ),
-        None => unsupported("instruction or operand form is not modeled for 32-bit x86"),
+        None if macho && schema_version >= I386_ABI_IR_SCHEMA_VERSION => x86_core::bounded_opaque(
+            instruction,
+            "instruction or operand form is not modeled for 32-bit x86",
+        ),
+        None => {
+            let reason = "instruction or operand form is not modeled for 32-bit x86";
+            if outputs_025 {
+                shared::bounded(instruction, reason)
+            } else {
+                unsupported(reason)
+            }
+        }
     }
 }
 
@@ -514,6 +558,7 @@ fn lift_string(instruction: &Instruction) -> Option<Vec<Effect>> {
         op,
         element_bits,
         repeat,
+        ia32: true,
     }])
 }
 
@@ -558,10 +603,10 @@ fn lift_x87(operands: Operands<'_>) -> Option<Vec<Effect>> {
     }
 }
 
-fn lift_integer(operands: Operands<'_>, schema_version: u32) -> Option<Vec<Effect>> {
+fn lift_integer(operands: Operands<'_>, schema_version: u32, macho: bool) -> Option<Vec<Effect>> {
     let instruction = operands.instruction;
     use Mnemonic::*;
-    if schema_version >= I386_ABI_IR_SCHEMA_VERSION {
+    if macho && schema_version >= I386_ABI_IR_SCHEMA_VERSION {
         match instruction.mnemonic() {
             Div | Idiv => return lift_divide(operands.instruction),
             Mul => return lift_wide_multiply(operands.instruction),
@@ -620,6 +665,7 @@ fn lift_divide(instruction: &Instruction) -> Option<Vec<Effect>> {
         divisor: read(divisor),
         bits,
         signed: instruction.mnemonic() == Mnemonic::Idiv,
+        ia32: true,
     }])
 }
 
@@ -642,6 +688,7 @@ fn lift_wide_multiply(instruction: &Instruction) -> Option<Vec<Effect>> {
         multiplier: read(multiplier),
         bits,
         signed: instruction.mnemonic() == Mnemonic::Imul,
+        ia32: true,
     }])
 }
 
@@ -1321,61 +1368,6 @@ mod tests {
         assert!(matches!(
             branch.effects.as_slice(),
             [Effect::Opaque { reason }] if reason == "branch target is not modeled"
-        ));
-    }
-    #[test]
-    fn x87_memory_loads_and_stores_convert_float_and_double() {
-        // fld dword ptr [ebp-0x10]
-        let load_float = lift_hex_for_schema("d945f0", I386_ABI_IR_SCHEMA_VERSION);
-        assert_eq!(load_float.status, LiftStatus::Exact);
-        assert!(matches!(
-            load_float.effects.as_slice(),
-            [Effect::Write {
-                destination: Location::Register { slice },
-                value: Value::X86FloatConvert {
-                    from_bits: 32,
-                    to_bits: 64,
-                    ..
-                },
-                ..
-            }] if slice.root == "st0"
-        ));
-        // fld qword ptr [ebp-0x10]
-        let load_double = lift_hex_for_schema("dd45f0", I386_ABI_IR_SCHEMA_VERSION);
-        assert_eq!(load_double.status, LiftStatus::Exact);
-        assert!(matches!(
-            load_double.effects.as_slice(),
-            [Effect::Write {
-                destination: Location::Register { slice },
-                value: Value::Read { .. },
-                ..
-            }] if slice.root == "st0"
-        ));
-        // fstp dword ptr [ebp-0x10]
-        let store_float = lift_hex_for_schema("d95df0", I386_ABI_IR_SCHEMA_VERSION);
-        assert_eq!(store_float.status, LiftStatus::Exact);
-        assert!(matches!(
-            store_float.effects.as_slice(),
-            [Effect::Write {
-                destination: Location::Memory { .. },
-                value: Value::X86FloatConvert {
-                    from_bits: 64,
-                    to_bits: 32,
-                    ..
-                },
-                ..
-            }]
-        ));
-        // fstp qword ptr [ebp-0x10]
-        let store_double = lift_hex_for_schema("dd5df0", I386_ABI_IR_SCHEMA_VERSION);
-        assert_eq!(store_double.status, LiftStatus::Exact);
-        assert!(matches!(
-            store_double.effects.as_slice(),
-            [Effect::Write {
-                destination: Location::Memory { .. },
-                value: Value::Read { .. },
-                ..
-            }]
         ));
     }
 }

@@ -160,7 +160,7 @@ pub struct GraphSideInfo {
 /// is a tail call, or an unrecovered continuation where the decompiler
 /// cannot show it as one. Each is reported, or assumed and counted, where
 /// it occurs, so none of them makes the whole function partial.
-const ACCOUNTED_GRAPH_WARNINGS: [&str; 18] = [
+const ACCOUNTED_GRAPH_WARNINGS: [&str; 19] = [
     "unresolved indirect call at ",
     "unresolved indirect branch at ",
     "interrupt or exception at ",
@@ -1657,7 +1657,17 @@ fn run_lifted_forked(
         };
     }
     debug_assert!(profile.passes.contains(PassSet::PRUNED_SSA));
-    let options = build_options(profile);
+    let mut options = build_options(profile);
+    if side.as_ref().is_some_and(|side| {
+        side.format == "macho"
+            && side.architecture == "i386"
+            && profile::base_profile_id(profile.id) == profile::I386_ABI_PROFILE
+    }) {
+        // Mach-O i386 keeps the low-lane scalar float model and the
+        // pre-0.2.5 operand text of the Darwin lift.
+        options.x86_float_lanes = true;
+        options.x86_memory_operands = false;
+    }
     let mut output = match fork {
         Some(fork) => native_forked(ir, side, profile, &options, callees, Some(fork)),
         None => native(ir, side, profile, &options, callees),
@@ -1803,7 +1813,11 @@ pub(crate) fn build_options(profile: &SemanticProfile) -> BuildOptions {
         call_results: profile.passes.contains(PassSet::CALLS),
         aarch64_ccmp_flags: profile.has_readable_structure(),
         arm32_svc_registers: profile.has_svc_registers(),
-        x86_float_lanes: profile::base_profile_id(profile.id) == profile::I386_ABI_PROFILE,
+        arm32_part_reads: profile.has_outputs_025_later(),
+        win64_xmm0_joins: profile.has_win64_xmm0_joins(),
+        late_float_results: profile.has_outputs_025_later(),
+        x86_memory_operands: profile.has_outputs_025_later(),
+        x86_float_lanes: false,
         ..BuildOptions::default()
     }
 }
@@ -2713,9 +2727,15 @@ fn native_forked(
                     stats,
                     pending,
                     profile.has_float_slices(),
-                    calls::function_convention(&ir, side.as_ref()),
+                    profile.has_outputs_025_later(),
+                    calls::function_convention(&ir, side.as_ref(), profile),
                     profile.has_frame_index_aliases(),
-                )
+                );
+                if profile.has_outputs_025_later() {
+                    function.upper_part_dropped =
+                        super::condense_demand::drop_kept_entry_values(&mut function) > 0;
+                }
+                stats
             });
             // Bit 101: a jump in a block simplification proved never to
             // run has no continuation to resolve.
@@ -2753,6 +2773,52 @@ fn native_forked(
                     && let Some(convention) = convention()
                 {
                     super::float_calls::restore_popped_returns(&ir, &mut function, convention);
+                }
+                // The pushes that only make room on the stack, before the
+                // calls are read: neither they nor the pops that drop them
+                // set an argument.
+                if profile.has_outputs_025_later()
+                    && let Some(convention) = convention()
+                {
+                    super::made_room::settle(&ir, &mut function, convention);
+                }
+                if let Some(side) = side.as_ref() {
+                    super::float_returns::hand_on(&mut function, &side.float_sites.float_alone);
+                }
+                let arm32_imports =
+                    profile.names_arm32_import_stubs() && profile.has_outputs_025_later();
+                if arm32_imports {
+                    super::arm32_float_results::hand_on(&mut function, callees);
+                }
+                let big_endian = profile.has_outputs_025_later()
+                    && side
+                        .as_ref()
+                        .is_some_and(|side| super::target_order::applies(&side.architecture))
+                    && super::emit::big_endian_memory(convention());
+                if big_endian {
+                    super::target_order::separate_swaps(&mut function);
+                }
+                // A function that sets both result registers returns the one
+                // its callers read.
+                if profile.has_outputs_025_later() {
+                    super::return_uses::float_results::prefer(
+                        &mut function,
+                        convention(),
+                        side.as_ref().and_then(|side| side.arm_mode),
+                        callees,
+                    );
+                }
+                if profile.has_outputs_025_later()
+                    && convention() == Some(crate::ir::CallConvention::Aapcs32Vfp)
+                {
+                    super::arm32_float_results::settle_beside_integer(&mut function, &ir, callees);
+                    super::arm32_float_results::settle_others(&mut function, &ir);
+                }
+                // R0 stood for the result of a call that a return hands on.
+                if function.float_tail.is_none() && arm32_imports {
+                    super::arm32_float_results::forget(&mut function, callees, false);
+                } else if convention() == Some(crate::ir::CallConvention::Aapcs32Vfp) {
+                    super::arm32_float_results::widen(&mut function);
                 }
                 let i386_stack_args = if side
                     .as_ref()

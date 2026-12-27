@@ -305,6 +305,12 @@ impl Translation<'_> {
 /// The part of a register by its name in 32-bit code. The XMM registers have
 /// the same names, and 32-bit code can name eight of them.
 fn slice(slice: RegisterSlice) -> Option<RegisterSlice> {
+    // x86_core names a 32-bit code instruction's registers already by their
+    // 32-bit roots when it lifts it in its own code size.
+    const R32: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+    if R32.contains(&slice.root.as_str()) {
+        return (slice.low_bit + slice.bits <= 32).then_some(slice);
+    }
     const NAMES: [(&str, &str); 8] = [
         ("rax", X86Implicit::A.root(true)),
         ("rcx", X86Implicit::C.root(true)),

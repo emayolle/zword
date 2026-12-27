@@ -474,9 +474,20 @@ fn value_reads(value: &Value, stored: bool, on: &mut OnRead<'_>) {
         Value::Constant { .. } | Value::Address { .. } | Value::ReadMemoryLanes { .. } => {}
         Value::Extend { value, .. }
         | Value::ByteSwap { value, .. }
+        | Value::X86FloatConvert { value, .. }
         | Value::CountLeadingZeros { value, .. }
         | Value::RepeatLane { value, .. }
         | Value::PackedShiftLeft { value, .. } => value_reads(value, false, on),
+        Value::X87Float { left, source, .. } => {
+            if let Some(left) = left {
+                value_reads(left, false, on);
+            }
+            value_reads(source, false, on);
+        }
+        Value::PackedShift { value, count, .. } => {
+            value_reads(value, false, on);
+            value_reads(count, false, on);
+        }
         Value::Binary {
             op: BinaryOp::Xor | BinaryOp::Subtract,
             left,
@@ -487,7 +498,9 @@ fn value_reads(value: &Value, stored: bool, on: &mut OnRead<'_>) {
         | Value::MipsDivide { left, right, .. }
         | Value::Arm32Add8Ge { left, right }
         | Value::Binary { left, right, .. }
-        | Value::PackedBinary { left, right, .. } => {
+        | Value::PackedBinary { left, right, .. }
+        | Value::PackedPack { left, right, .. }
+        | Value::PackedFloat { left, right, .. } => {
             value_reads(left, false, on);
             value_reads(right, false, on);
         }

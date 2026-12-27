@@ -5534,7 +5534,20 @@ fn arguments(
         return (Vec::new(), Source::Unknown);
     };
     if let CallConvention::I386(call) = convention {
-        return i386::arguments(function, site, frame, call, calls_at, i386_stack_args);
+        let words: &[ValueId] = if tail {
+            i386::handed_words(function, site)
+        } else {
+            &[]
+        };
+        return i386::arguments(
+            function,
+            site,
+            words,
+            frame,
+            call,
+            calls_at,
+            i386_stack_args,
+        );
     }
     let mips_o32 = convention == CallConvention::MipsO32;
     if mips_o32 && !matches!(site.target, Target::Direct { .. }) {
@@ -7427,20 +7440,48 @@ fn describe(
             });
         (argument.into_iter().collect(), Source::Summary)
     } else {
-        let (mut args, mut arity) = arguments(
-            function,
-            site,
-            frame,
-            prototype,
-            callees,
-            i386_stack_args,
-            tail,
-            further,
-            calls_at,
-            valid_c,
-            call_boundaries,
-            &mut stack,
-        );
+        let declared_arguments = |fixed, stack: &mut StackEvidence<'_>| {
+            x64::arguments(
+                function,
+                site,
+                frame,
+                fixed,
+                calls_at,
+                call_boundaries,
+                stack,
+            )
+        };
+        let mut found = fixed
+            .and_then(|fixed| declared_arguments(fixed, &mut stack))
+            .map(|args| (args, Source::Prototype));
+        if found.is_none() {
+            let inferred = arguments(
+                function,
+                site,
+                frame,
+                counted,
+                callees,
+                i386_stack_args,
+                tail,
+                further,
+                calls_at,
+                valid_c,
+                call_boundaries,
+                &mut stack,
+            );
+            // An XMM register shown for a declared integer parameter.
+            fixed = (win64_declared
+                && inferred.1 == Source::Prototype
+                && inferred.0.iter().any(|arg| arg.float.is_some()))
+            .then(|| callees.fixed_prototype(&callee?, None))
+            .flatten();
+            found = Some(match fixed {
+                Some(fixed) => declared_arguments(fixed, &mut stack)
+                    .map_or(inferred, |args| (args, Source::Prototype)),
+                None => inferred,
+            });
+        }
+        let (mut args, mut arity) = found.expect("set above");
         if call_boundaries && !(prototype.is_some() && stack.incomplete) {
             callee_stack_arguments(
                 function,

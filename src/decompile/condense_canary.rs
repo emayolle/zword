@@ -443,7 +443,7 @@ const MAX_STATUS_ROUNDS: usize = 4;
 /// simplification again when either changed something. `pending` asks for
 /// the simplification anyway: the caller made constants nothing has
 /// propagated yet (`run_darwin`, `sccp::fold_read_only`). `float_slices`
-/// is profile bit 66 (`condense_demand::run`).
+/// is profile bit 66 and `merges` bit 60 (`condense_demand::run`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_and_simplify(
     function: &mut Function,
@@ -451,6 +451,7 @@ pub fn run_and_simplify(
     mut stats: simplify::Stats,
     pending: bool,
     float_slices: bool,
+    merges: bool,
     convention: Option<crate::ir::CallConvention>,
     frame_indexes: bool,
 ) -> simplify::Stats {
@@ -465,6 +466,7 @@ pub fn run_and_simplify(
         | super::condense_demand::run_with_aliasing(
             function,
             float_slices,
+            merges,
             aliasing.as_ref(),
             narrow_partial,
         );
@@ -480,6 +482,7 @@ pub fn run_and_simplify(
                 | super::condense_demand::run_with_aliasing(
                     function,
                     float_slices,
+                    merges,
                     aliasing.as_ref(),
                     narrow_partial,
                 );

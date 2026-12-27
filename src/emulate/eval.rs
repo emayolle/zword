@@ -12,8 +12,8 @@ use crate::ir::{
     Aarch64Condition, Aarch64FloatFixedOp, Aarch64FloatOp, Aarch64PacOp, Aarch64RoundingMode,
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
     PackedBinaryOp, PackedPackOp, RegisterName, RegisterSlice, SelectCondition, Value,
-    X86BitCountOp, X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp,
-    register_root_bits,
+    X86BitCountOp, X86BitUpdate, X86Flag, X86FloatOp, X86Implicit, X86Repeat, X86StringOp,
+    X86SystemOp, register_root_bits,
 };
 
 use super::memory::{Access, Memory, MemoryError};

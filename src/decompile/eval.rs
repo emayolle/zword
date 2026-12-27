@@ -22,7 +22,8 @@ use crate::ir::{
     Aarch64AesOp, Aarch64Condition, Arm32Condition, BinaryOp, CallConvention, ControlTarget,
     Effect, EffectiveAddress, FlagRule, FunctionIr, InstructionIr, IrBlock, LiftStatus, Location,
     PackedBinaryOp, PackedPackOp, RegisterSlice, SelectCondition, Value, X86BitCountOp,
-    X86BitUpdate, X86Flag, X86FloatOp, X86Repeat, X86StringOp, X86SystemOp, r5900_gpr_slice,
+    X86BitUpdate, X86Flag, X86FloatOp, X86Implicit, X86Repeat, X86StringOp, X86SystemOp,
+    r5900_gpr_slice,
 };
 use crate::ssa::Variable;
 
@@ -1639,15 +1640,12 @@ impl Machine {
                     return unmodeled("wide multiply width");
                 }
                 let bits = *bits;
-                let (acc_root, high_root) = if crate::ir::x86_32_register_schema(schema_version) {
-                    ("eax", "edx")
-                } else {
-                    ("rax", "rdx")
-                };
-                let rax = self.register(acc_root);
+                let (low_root, high_root) =
+                    (X86Implicit::A.root(*ia32), X86Implicit::D.root(*ia32));
+                let rax = self.register(low_root);
                 let multiplier = self.value(multiplier)?;
                 let old_rdx = self.register(high_root);
-                staged.mark(Key::Register(acc_root.to_owned()), index);
+                staged.mark(Key::Register(low_root.to_owned()), index);
                 if bits != 8 {
                     staged.mark(Key::Register(high_root.to_owned()), index);
                 }
@@ -1686,22 +1684,18 @@ impl Machine {
                         };
                         staged
                             .registers
-                            .push((acc_root.to_owned(), merge(rax, ax, 16)));
+                            .push((low_root.to_owned(), merge(rax, ax, 16)));
                     }
                     16 => {
                         staged
                             .registers
-                            .push((acc_root.to_owned(), merge(rax, low, 16)));
+                            .push((low_root.to_owned(), merge(rax, low, 16)));
                         staged
                             .registers
                             .push((high_root.to_owned(), merge(old_rdx, high, 16)));
                     }
-                    32 => {
-                        staged.registers.push((acc_root.to_owned(), low));
-                        staged.registers.push((high_root.to_owned(), high));
-                    }
                     _ => {
-                        staged.registers.push((acc_root.to_owned(), low));
+                        staged.registers.push((low_root.to_owned(), low));
                         staged.registers.push((high_root.to_owned(), high));
                     }
                 }
@@ -1978,7 +1972,8 @@ impl Machine {
                 divisor,
                 bits,
                 signed,
-            } => self.stage_x86_divide(staged, index, divisor, *bits, *signed, schema_version)?,
+                ia32,
+            } => self.stage_x86_divide(staged, index, divisor, *bits, *signed, *ia32)?,
             Effect::X86BitTest {
                 target,
                 index: bit,
@@ -2042,9 +2037,8 @@ impl Machine {
                 op,
                 element_bits,
                 repeat,
-            } => {
-                self.stage_x86_string(staged, index, *op, *element_bits, *repeat, schema_version)?
-            }
+                ia32,
+            } => self.stage_x86_string(staged, index, *op, *element_bits, *repeat, *ia32)?,
             Effect::Aarch64PointerAuth {
                 pointer,
                 modifier,
@@ -3124,18 +3118,14 @@ impl Machine {
         divisor: &Value,
         bits: u16,
         sign: bool,
-        schema_version: u32,
+        ia32: bool,
     ) -> Result<(), Unmodeled> {
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return unmodeled("divide width");
         }
-        let (acc_root, high_root) = if crate::ir::x86_32_register_schema(schema_version) {
-            ("eax", "edx")
-        } else {
-            ("rax", "rdx")
-        };
-        let rax = self.register(acc_root);
-        let rdx = self.register(high_root);
+        let (low, high) = (X86Implicit::A.root(ia32), X86Implicit::D.root(ia32));
+        let rax = self.register(low);
+        let rdx = self.register(high);
         let divisor = self.value(divisor)?.map(|value| value & mask(bits));
         let dividend = match bits {
             8 => rax.map(|rax| rax & 0xffff),
@@ -3502,23 +3492,18 @@ impl Machine {
         op: X86StringOp,
         element_bits: u16,
         repeat: X86Repeat,
-        schema_version: u32,
+        ia32: bool,
     ) -> Result<(), Unmodeled> {
         if !matches!(element_bits, 8 | 16 | 32 | 64) {
             return unmodeled("string element width");
         }
-        let i386 = crate::ir::x86_32_register_schema(schema_version);
-        let (source_root, destination_root, count_root, accumulator_root) = if i386 {
-            ("esi", "edi", "ecx", "eax")
-        } else {
-            ("rsi", "rdi", "rcx", "rax")
-        };
-        let address_bits = if i386 { 32 } else { 64 };
         let step = u128::from(element_bits / 8);
-        let mut rsi = self.register(source_root);
-        let mut rdi = self.register(destination_root);
-        let mut rcx = self.register(count_root);
-        let mut rax = self.register(accumulator_root);
+        let root = |register: X86Implicit| register.root(ia32);
+        let address_bits = if ia32 { 32 } else { 64 };
+        let mut rsi = self.register(root(X86Implicit::Si));
+        let mut rdi = self.register(root(X86Implicit::Di));
+        let mut rcx = self.register(root(X86Implicit::C));
+        let mut rax = self.register(root(X86Implicit::A));
         let mut flags = self.flags;
         let mut written: HashMap<u64, Option<u8>> = HashMap::new();
         let mut order: Vec<(u64, u16, Scalar)> = Vec::new();
@@ -3662,16 +3647,16 @@ impl Machine {
             self.stage_store(staged, effect, Some(u128::from(at)), bits, value)?;
         }
         if op.reads_source_index() {
-            self.stage_register(staged, effect, &register(source_root), rsi, false)?;
+            self.stage_register(staged, effect, &register(X86Implicit::Si), rsi, false)?;
         }
         if op.reads_destination_index() {
-            self.stage_register(staged, effect, &register(destination_root), rdi, false)?;
+            self.stage_register(staged, effect, &register(X86Implicit::Di), rdi, false)?;
         }
         if repeat != X86Repeat::None {
-            self.stage_register(staged, effect, &register(count_root), rcx, false)?;
+            self.stage_register(staged, effect, &register(X86Implicit::C), rcx, false)?;
         }
         if op == X86StringOp::Load {
-            self.stage_register(staged, effect, &register(accumulator_root), rax, false)?;
+            self.stage_register(staged, effect, &register(X86Implicit::A), rax, false)?;
         }
         if op.compares() && ran > 0 {
             self.stage_flags(staged, effect, flags);

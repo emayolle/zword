@@ -5581,6 +5581,7 @@ fn lift_function_with_layers(
                             x86_32_ir::Layers {
                                 leavew,
                                 outputs_025,
+                                macho: graph.format == "macho" && graph.architecture == "i386",
                             },
                         );
                         // INT 29h is the Windows fast-fail service on i386

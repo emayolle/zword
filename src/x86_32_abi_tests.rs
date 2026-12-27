@@ -1621,10 +1621,10 @@ fn a_vtable_call_through_this_is_seen_by_the_stack_walk() {
         &[],
     )]);
     let mut facts = Vec::new();
-    let report = walk(
+    let report = fact_walk(
         &graph,
         &mut |_, _, _| CallStep::Pops(0),
-        &mut |record, _, state| {
+        &mut |record, _, state: &FactState| {
             if record.address == 0x401006 {
                 facts.push((
                     record.address,
@@ -1663,10 +1663,10 @@ fn call_next_and_a_frame_slot_carry_a_pic_constant() {
         &[],
     )]);
     let mut seen = None;
-    let _ = walk(
+    let _ = fact_walk(
         &graph,
         &mut caller_clean_step,
-        &mut |record, _, state| {
+        &mut |record, _, state: &FactState| {
             if record.address == 0x40100f {
                 seen = Some((
                     state.values[index_of(Register::EBX).unwrap()],

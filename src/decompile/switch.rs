@@ -239,6 +239,23 @@ struct Evaluate<'a> {
     selector_values: &'a [ValueId],
     /// Phi values whose operands are being evaluated, to stop at a cycle.
     active_phis: Vec<ValueId>,
+    /// The table is addressed from the value the selector was made from
+    /// (`x`, where the selector is `x - 97`), as a byte table right after
+    /// its jump is: that value and the constant added to it.
+    unbiased: Option<(ValueId, u128)>,
+}
+
+/// The value and constant whose sum `sel` is.
+fn unbiased(function: &Function, sel: ValueId) -> Option<(ValueId, u128)> {
+    let constant = |id: ValueId| match function.value(id).op {
+        Op::Const(constant) => Some(constant.get()),
+        _ => None,
+    };
+    match function.value(sel).op {
+        Op::Bin(BinaryOp::Add, a, b) => Some((a, constant(b)?)),
+        Op::Bin(BinaryOp::Subtract, a, b) => Some((a, constant(b)?.wrapping_neg())),
+        _ => None,
+    }
 }
 
 /// Most operations compared when two address expressions are matched.
@@ -669,30 +686,60 @@ fn recover_one(
     if block.preds.is_empty() {
         return None;
     }
-    let mut selectors = Vec::with_capacity(block.preds.len());
-    let mut high = None;
-    let mut guard = dispatch;
-    for &pred in &block.preds {
-        if pred == dispatch {
-            return None;
-        }
-        let (sel, upper) = admitted(function, pred, dispatch)?;
-        if high.is_some_and(|known| known != upper) {
-            return None;
-        }
-        high = Some(upper);
-        selectors.push(sel);
+    let mut selectors = Vec::new();
+    let (guard, sel, high) = if let &[guard] = block.preds.as_slice() {
         if guard == dispatch {
-            guard = pred;
+            return None;
         }
-    }
-    let Some(high) = high else {
-        return None;
+        let (sel, high) = admitted(function, guard, dispatch)?;
+        selectors.push(sel);
+        (guard, sel, high)
+    } else {
+        let mut found = None;
+        // The recovery has read a bound on each way. No arm of one guard is
+        // the switch then, so the dispatch block stands in as for a mask.
+        if !evidence.reentry_guards.is_empty()
+            && evidence.encoding.starts_with("x86_32_")
+            && let Some((sel, high)) = admitted_on_every_way(function, dispatch)
+        {
+            selectors.push(sel);
+            found = Some((dispatch, sel, high));
+        }
+        if found.is_none() {
+            let mut high = None;
+            let mut guard = dispatch;
+            let mut sels = Vec::new();
+            let mut ok = true;
+            for &pred in &block.preds {
+                if pred == dispatch {
+                    ok = false;
+                    break;
+                }
+                let Some((sel, upper)) = admitted(function, pred, dispatch) else {
+                    ok = false;
+                    break;
+                };
+                if high.is_some_and(|known| known != upper) {
+                    ok = false;
+                    break;
+                }
+                high = Some(upper);
+                sels.push(sel);
+                if guard == dispatch {
+                    guard = pred;
+                }
+            }
+            if ok && let Some(high) = high {
+                selectors = sels;
+                found = Some((guard, selectors[0], high));
+            }
+        }
+        found?
     };
     if high >= MAX_CASES {
         return None;
     }
-    let sel = selectors[0];
+    let reloads = reloads && !fenced(function, guard, dispatch, sel);
     let rounded = match &evidence.selector_proof {
         Some(SelectorProof::RoundedUnsigned {
             input_upper_bound,
@@ -748,6 +795,8 @@ fn recover_one(
                 .map(u128::from),
             selector_values: &selectors,
             active_phis: Vec::new(),
+            unbiased: crate::gba_flow::CaseHelper::of_encoding(&evidence.encoding)
+                .and_then(|_| unbiased(function, sel)),
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;
@@ -837,6 +886,7 @@ fn recover_masked(
             base: None,
             selector_values: &[],
             active_phis: Vec::new(),
+            unbiased: None,
         };
         let address = evaluate.eval(*target)?;
         read = evaluate.read;

@@ -593,7 +593,7 @@ fn entry_class(model: &crate::classes::ClassModel, raw: &str) -> Option<usize> {
 fn caller_clean_step(
     _record: &InstructionRecord,
     instruction: &Instruction,
-    _state: &State,
+    _state: &FactState,
 ) -> CallStep {
     if instruction.op0_kind() == OpKind::NearBranch32
         && instruction.near_branch_target() == instruction.next_ip()
@@ -616,7 +616,7 @@ fn infer_field_classes(
     let mut found: BTreeMap<i64, usize> = BTreeMap::new();
     let mut conflicts: BTreeSet<i64> = BTreeSet::new();
     let mut cache: HashMap<u64, Option<usize>> = HashMap::new();
-    let _ = walk(
+    let _ = fact_walk(
         graph,
         &mut caller_clean_step,
         &mut |record, instruction, state| {
@@ -689,7 +689,7 @@ fn resolve_virtual_calls(image: &Image, graph: &mut FunctionGraph) {
     };
     let fields = infer_field_classes(&classes, graph);
     let mut sites = Vec::new();
-    let _ = walk(
+    let _ = fact_walk(
         graph,
         &mut caller_clean_step,
         &mut |record, instruction, state| {
@@ -1247,7 +1247,7 @@ pub(crate) fn infer_i386_dispatches(
     }
     let wanted: BTreeSet<u64> = candidates.iter().map(|c| c.fact_address).collect();
     let mut facts: BTreeMap<u64, [Option<RegFact>; 8]> = BTreeMap::new();
-    let _ = walk(
+    let _ = fact_walk(
         graph,
         &mut caller_clean_step,
         &mut |record, _instruction, state| {
@@ -1397,6 +1397,568 @@ fn account_indirect_calls(graph: &mut FunctionGraph) {
     graph.warnings.dedup();
 }
 
+/// Where an object pointer came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectOrigin {
+    /// The function's first stack argument (`this`).
+    This,
+    /// A pointer field loaded at this offset from `this`.
+    Field(i64),
+}
+
+/// What a register or a stack word holds on every path that reaches an
+/// instruction, for resolving i386 virtual calls and switch tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegFact {
+    /// A pointer to an object, with where it came from.
+    Object(ObjectOrigin),
+    /// The vtable pointer loaded from that object.
+    Vtable(ObjectOrigin),
+    /// A constant 32-bit value.
+    Constant(u64),
+}
+
+/// The most entry-relative stack words one walk remembers.
+const MAX_STACK_FACTS: usize = 512;
+
+/// The state the walk follows at one instruction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FactState {
+    /// The stack pointer, relative to its value at entry.
+    esp: Option<i64>,
+    /// The frame pointer, when it holds an entry-relative stack address.
+    ebp: Option<i64>,
+    /// Registers that may still hold their value from entry (bit per
+    /// [`REGISTERS`] entry).
+    entry: u8,
+    /// Bytes of each register written on every path, by [`byte_mask`]: a
+    /// read of only those bytes reads no entry value. `mov cl, ...` marks
+    /// the low byte, `mov ch, ...` the high one, `mov cx, ...` both.
+    written_bytes: [u8; 8],
+    /// The import slot each register was loaded from on every path, and
+    /// the address of the load.
+    slots: [Option<(u64, u64)>; 8],
+    /// The symbolic value each register holds on every path.
+    values: [Option<RegFact>; 8],
+    /// The symbolic value of each entry-relative stack word written on
+    /// every path.
+    memory: BTreeMap<i64, RegFact>,
+}
+
+impl FactState {
+    fn entry() -> Self {
+        Self {
+            esp: Some(0),
+            ebp: None,
+            entry: 0xff,
+            written_bytes: [0; 8],
+            slots: [None; 8],
+            values: [None; 8],
+            memory: BTreeMap::new(),
+        }
+    }
+
+    /// Remember, or forget, the fact of one stack word.
+    fn remember(&mut self, offset: i64, value: Option<RegFact>) {
+        match value {
+            Some(value) => {
+                if self.memory.contains_key(&offset) || self.memory.len() < MAX_STACK_FACTS {
+                    self.memory.insert(offset, value);
+                }
+            }
+            None => {
+                self.memory.remove(&offset);
+            }
+        }
+    }
+
+    /// The join of two states, and whether their stack pointers are both
+    /// known and differ.
+    fn join(&self, other: &Self) -> (Self, bool) {
+        let conflict = matches!((self.esp, other.esp), (Some(a), Some(b)) if a != b);
+        let same = |a: Option<i64>, b: Option<i64>| if a == b { a } else { None };
+        let mut slots = [None; 8];
+        let mut written_bytes = [0; 8];
+        let mut values = [None; 8];
+        for index in 0..8 {
+            if self.slots[index] == other.slots[index] {
+                slots[index] = self.slots[index];
+            }
+            if self.values[index] == other.values[index] {
+                values[index] = self.values[index];
+            }
+            written_bytes[index] = self.written_bytes[index] & other.written_bytes[index];
+        }
+        let memory = self
+            .memory
+            .iter()
+            .filter(|(offset, value)| other.memory.get(offset) == Some(value))
+            .map(|(offset, value)| (*offset, *value))
+            .collect();
+        (
+            Self {
+                esp: same(self.esp, other.esp),
+                ebp: same(self.ebp, other.ebp),
+                entry: self.entry | other.entry,
+                written_bytes,
+                slots,
+                values,
+                memory,
+            },
+            conflict,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FactExitKind {
+    Return(u16),
+    TailImport(u64),
+    TailDirect(u64),
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FactExit {
+    kind: FactExitKind,
+    esp: Option<i64>,
+}
+
+#[derive(Debug, Default)]
+struct FactReport {
+    exits: Vec<FactExit>,
+    /// Paths that join disagree about a known stack pointer.
+    conflict: bool,
+    /// Returns found, by address, with the stack pointer there.
+    returns: BTreeMap<u64, Option<i64>>,
+}
+
+/// Follow the stack pointer, the frame pointer, entry values and loaded
+/// import slots over the graph from its entry. `call_step` says what each
+/// call does to the stack pointer; `visit` sees every instruction with the
+/// state before it, the last time with the final one.
+fn fact_walk(
+    graph: &FunctionGraph,
+    call_step: &mut dyn FnMut(&InstructionRecord, &Instruction, &FactState) -> CallStep,
+    visit: &mut dyn FnMut(&InstructionRecord, &Instruction, &FactState),
+    is_slot: &dyn Fn(u64) -> bool,
+) -> FactReport {
+    let mut report = FactReport::default();
+    let starts: HashMap<u64, usize> = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| (block.start, index))
+        .collect();
+    let Some(&entry) = starts.get(&graph.entry) else {
+        report.conflict = true;
+        return report;
+    };
+    let decoded: Vec<Vec<Option<Instruction>>> = graph
+        .blocks
+        .iter()
+        .map(|block| block.instructions.iter().map(decode).collect())
+        .collect();
+    let mut factory = InstructionInfoFactory::new();
+    let mut states: Vec<Option<FactState>> = vec![None; graph.blocks.len()];
+    states[entry] = Some(FactState::entry());
+    let mut work = vec![entry];
+    let mut exits: BTreeMap<u64, FactExit> = BTreeMap::new();
+    // Each block's state can only lose information, a bounded number of
+    // times; the bound guards the loop all the same.
+    let mut budget = graph.blocks.len().saturating_mul(64).max(1024);
+    while let Some(block_index) = work.pop() {
+        if budget == 0 {
+            report.conflict = true;
+            break;
+        }
+        budget -= 1;
+        let block = &graph.blocks[block_index];
+        let Some(mut state) = states[block_index].clone() else {
+            continue;
+        };
+        let mut last: Option<(&InstructionRecord, Instruction)> = None;
+        for (record, instruction) in block.instructions.iter().zip(&decoded[block_index]) {
+            let Some(instruction) = instruction else {
+                // An instruction that does not decode: nothing is known
+                // after it.
+                state.esp = None;
+                state.ebp = None;
+                state.slots = [None; 8];
+                state.values = [None; 8];
+                last = None;
+                continue;
+            };
+            visit(record, instruction, &state);
+            let step = if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                Some(call_step(record, instruction, &state))
+            } else {
+                None
+            };
+            if instruction.flow_control() == FlowControl::Return {
+                let kind = match instruction.code() {
+                    Code::Retnd => FactExitKind::Return(0),
+                    Code::Retnd_imm16 => FactExitKind::Return(instruction.immediate16()),
+                    _ => FactExitKind::Unresolved,
+                };
+                exits.insert(
+                    record.address,
+                    FactExit {
+                        kind,
+                        esp: state.esp,
+                    },
+                );
+                report.returns.insert(record.address, state.esp);
+            }
+            fact_transfer(
+                &mut factory,
+                &mut state,
+                instruction,
+                step,
+                is_slot,
+                record.address,
+            );
+            last = Some((record, *instruction));
+        }
+        // A jump that leaves the graph: a tail call.
+        if let Some((record, instruction)) = &last
+            && matches!(
+                instruction.flow_control(),
+                FlowControl::UnconditionalBranch | FlowControl::IndirectBranch
+            )
+            && !block
+                .successors
+                .iter()
+                .any(|successor| starts.contains_key(successor))
+        {
+            let kind = if let Some(slot) = absolute_slot(instruction) {
+                FactExitKind::TailImport(slot)
+            } else if instruction.op0_kind() == OpKind::NearBranch32 {
+                FactExitKind::TailDirect(instruction.near_branch_target())
+            } else if record.pe_import.is_some() {
+                FactExitKind::TailImport(
+                    record
+                        .pe_import
+                        .as_ref()
+                        .map_or(0, |import| import.use_site.slot_address),
+                )
+            } else {
+                FactExitKind::Unresolved
+            };
+            // The stack pointer before the jump: the jump does not move it.
+            exits.insert(
+                record.address,
+                FactExit {
+                    kind,
+                    esp: state.esp,
+                },
+            );
+        }
+        for successor in &block.successors {
+            let Some(&next) = starts.get(successor) else {
+                continue;
+            };
+            let joined = match &states[next] {
+                None => Some(state.clone()),
+                Some(existing) => {
+                    let (joined, conflict) = existing.join(&state);
+                    report.conflict |= conflict;
+                    (joined != *existing).then_some(joined)
+                }
+            };
+            if let Some(joined) = joined {
+                states[next] = Some(joined);
+                work.push(next);
+            }
+        }
+    }
+    report.exits = exits.into_values().collect();
+    report
+}
+
+/// The state after one instruction.
+/// The `[esp+N]` or `[ebp+N]` address an instruction reads, relative to
+/// the stack pointer at entry.
+fn fact_stack_offset(state: &FactState, instruction: &Instruction) -> Option<i64> {
+    if instruction.memory_index() != Register::None {
+        return None;
+    }
+    let displacement = i64::from(instruction.memory_displacement32() as i32);
+    match instruction.memory_base() {
+        Register::ESP => state.esp?.checked_add(displacement),
+        Register::EBP => state.ebp?.checked_add(displacement),
+        _ => None,
+    }
+}
+
+/// The fact of a 32-bit immediate operand, or of one whose low 32 bits
+/// are an address or constant.
+fn fact_immediate_fact(instruction: &Instruction, operand: u32) -> Option<RegFact> {
+    match instruction.op_kind(operand) {
+        OpKind::Immediate8
+        | OpKind::Immediate16
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate32
+        | OpKind::Immediate32to64 => Some(RegFact::Constant(u64::from(
+            instruction.immediate(operand) as u32,
+        ))),
+        OpKind::Immediate64 => Some(RegFact::Constant(instruction.immediate(operand))),
+        _ => None,
+    }
+}
+
+/// The fact of a `mov` source operand read as 32 bits.
+fn fact_source_fact(instruction: &Instruction, values: &[Option<RegFact>; 8]) -> Option<RegFact> {
+    if instruction.op1_kind() == OpKind::Register && instruction.op1_register().size() == 4 {
+        return index_of(instruction.op1_register()).and_then(|source| values[source]);
+    }
+    fact_immediate_fact(instruction, 1)
+}
+
+/// The fact of a 32-bit memory load: a stack word if its offset is known,
+/// else the vtable or field of an object pointer in the base register.
+fn fact_load_fact(
+    state: &FactState,
+    instruction: &Instruction,
+    values: &[Option<RegFact>; 8],
+) -> Option<RegFact> {
+    if let Some(offset) = fact_stack_offset(state, instruction) {
+        return state
+            .memory
+            .get(&offset)
+            .copied()
+            .or_else(|| (offset == 4).then_some(RegFact::Object(ObjectOrigin::This)));
+    }
+    if instruction.memory_index() != Register::None {
+        return None;
+    }
+    let displacement = i64::from(instruction.memory_displacement32() as i32);
+    let base = index_of(instruction.memory_base())?;
+    match values[base]? {
+        RegFact::Object(origin) if displacement == 0 => Some(RegFact::Vtable(origin)),
+        RegFact::Object(ObjectOrigin::This) if displacement > 0 => {
+            Some(RegFact::Object(ObjectOrigin::Field(displacement)))
+        }
+        _ => None,
+    }
+}
+
+fn fact_transfer(
+    factory: &mut InstructionInfoFactory,
+    state: &mut FactState,
+    instruction: &Instruction,
+    step: Option<CallStep>,
+    is_slot: &dyn Fn(u64) -> bool,
+    address: u64,
+) {
+    let info = factory.info(instruction);
+    // Entry values and loaded slots of the registers written.
+    let mut written: u8 = 0;
+    let mut partly: u8 = 0;
+    for used in info.used_registers() {
+        let Some(index) = index_of(used.register()) else {
+            continue;
+        };
+        match used.access() {
+            OpAccess::Write | OpAccess::ReadWrite => {
+                if used.register().size() == 4 {
+                    written |= 1 << index;
+                } else {
+                    partly |= 1 << index;
+                    state.written_bytes[index] |= byte_mask(used.register());
+                }
+            }
+            OpAccess::CondWrite | OpAccess::ReadCondWrite => partly |= 1 << index,
+            _ => {}
+        }
+    }
+    if let Some(index) = reads_not_counted(ReadRule::Before025, instruction)
+        && instruction.mnemonic() == Mnemonic::Mov
+    {
+        // `mov edi, edi` changes nothing.
+        written &= !(1 << index);
+    }
+    if step.is_some() {
+        written |= VOLATILE;
+    }
+    let values_before = state.values;
+    let esp_before = state.esp;
+    let ebp_before = state.ebp;
+    state.entry &= !written;
+    for index in 0..8 {
+        if written & (1 << index) != 0 {
+            // No byte of the entry value is left on this path. The mask
+            // must say so too: paths join it with AND, and a partly
+            // written path on the other side would otherwise restore a
+            // byte that this path overwrote whole.
+            state.written_bytes[index] = 0b1111;
+        }
+        if (written | partly) & (1 << index) != 0 {
+            state.slots[index] = None;
+            state.values[index] = None;
+        }
+    }
+    if instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op1_kind() == OpKind::Memory
+        && let Some(index) = index_of(instruction.op0_register())
+        && instruction.op0_register().size() == 4
+        && let Some(slot) = absolute_operand(instruction)
+        && is_slot(slot)
+    {
+        state.slots[index] = Some((slot, address));
+    }
+    match instruction.mnemonic() {
+        Mnemonic::Mov => {
+            if instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().size() == 4
+                && let Some(destination) = index_of(instruction.op0_register())
+            {
+                let value = if instruction.op1_kind() == OpKind::Memory {
+                    if instruction.memory_size().size() == 4 {
+                        fact_load_fact(state, instruction, &values_before)
+                    } else {
+                        None
+                    }
+                } else {
+                    fact_source_fact(instruction, &values_before)
+                };
+                state.values[destination] = value;
+            } else if instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_size().size() == 4
+                && let Some(offset) = fact_stack_offset(state, instruction)
+            {
+                state.remember(offset, fact_source_fact(instruction, &values_before));
+            }
+        }
+        Mnemonic::Pop => {
+            if instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register().size() == 4
+                && let Some(destination) = index_of(instruction.op0_register())
+            {
+                let value = esp_before.and_then(|esp| state.memory.get(&esp).copied());
+                state.values[destination] = value;
+            }
+        }
+        Mnemonic::Push => {
+            if let Some(esp) = esp_before {
+                let value = if instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register().size() == 4
+                {
+                    index_of(instruction.op0_register()).and_then(|source| values_before[source])
+                } else {
+                    fact_immediate_fact(instruction, 0)
+                };
+                state.remember(esp - 4, value);
+            }
+        }
+        _ => {}
+    }
+    // The stack and frame pointers.
+    if let Some(step) = step {
+        let call_next = instruction.op0_kind() == OpKind::NearBranch32
+            && instruction.near_branch_target() == instruction.next_ip();
+        state.esp = match step {
+            CallStep::Pops(pops) => esp_before.map(|esp| esp + pops),
+            CallStep::Frame { esp, ebp } => {
+                state.ebp = ebp.and_then(|ebp| esp_before.map(|before| before + ebp));
+                esp_before.map(|before| before + esp)
+            }
+            CallStep::Unknown => None,
+        };
+        if call_next && let Some(esp) = state.esp {
+            state.remember(
+                esp,
+                Some(RegFact::Constant(
+                    instruction.next_ip() & u64::from(u32::MAX),
+                )),
+            );
+        }
+        return;
+    }
+    match instruction.mnemonic() {
+        Mnemonic::Leave => {
+            state.esp = ebp_before.map(|ebp| ebp + 4);
+            state.ebp = None;
+            return;
+        }
+        Mnemonic::Enter => {
+            if instruction.immediate8_2nd() == 0 {
+                let frame = esp_before.map(|esp| esp - 4);
+                state.ebp = frame;
+                state.esp = frame.map(|frame| frame - i64::from(instruction.immediate16()));
+            } else {
+                state.esp = None;
+                state.ebp = None;
+            }
+            return;
+        }
+        _ => {}
+    }
+    let destination = (instruction.op_count() > 0 && instruction.op0_kind() == OpKind::Register)
+        .then(|| instruction.op0_register());
+    let writes_esp = written & (1 << ESP) != 0 || partly & (1 << ESP) != 0;
+    let writes_ebp = written & (1 << 5) != 0 || partly & (1 << 5) != 0;
+    let explicit_esp = destination == Some(Register::ESP) && writes_esp;
+    let explicit_ebp = destination == Some(Register::EBP) && writes_ebp;
+    let source_register =
+        (instruction.op1_kind() == OpKind::Register).then(|| instruction.op1_register());
+    let immediate = match instruction.op1_kind() {
+        OpKind::Immediate8to32 | OpKind::Immediate32 | OpKind::Immediate8 => {
+            Some(i64::from(instruction.immediate(1) as i32))
+        }
+        _ => None,
+    };
+    let lea_base = |state_esp: Option<i64>, state_ebp: Option<i64>| {
+        if instruction.mnemonic() != Mnemonic::Lea || instruction.memory_index() != Register::None {
+            return None;
+        }
+        let displacement = i64::from(instruction.memory_displacement32() as i32);
+        match instruction.memory_base() {
+            Register::ESP => state_esp.map(|esp| esp + displacement),
+            Register::EBP => state_ebp.map(|ebp| ebp + displacement),
+            _ => None,
+        }
+    };
+    if explicit_esp {
+        state.esp = match (instruction.mnemonic(), source_register, immediate) {
+            (Mnemonic::Add, None, Some(value)) => esp_before.map(|esp| esp + value),
+            (Mnemonic::Sub, None, Some(value)) => esp_before.map(|esp| esp - value),
+            (Mnemonic::Mov, Some(Register::EBP), _) => ebp_before,
+            (Mnemonic::Lea, _, _) => lea_base(esp_before, ebp_before),
+            _ => None,
+        };
+    } else if writes_esp {
+        // Pushes, pops and the other implicit stack operations. A pop of
+        // ESP itself replaces it.
+        let increment = i64::from(instruction.stack_pointer_increment());
+        state.esp = if increment != 0 && destination != Some(Register::ESP) {
+            esp_before.map(|esp| esp + increment)
+        } else {
+            None
+        };
+    }
+    if explicit_ebp {
+        state.ebp = match (instruction.mnemonic(), source_register, immediate) {
+            (Mnemonic::Mov, Some(Register::ESP), _) => esp_before,
+            (Mnemonic::Lea, _, _) => lea_base(esp_before, ebp_before),
+            (Mnemonic::Add, None, Some(value)) => ebp_before.map(|ebp| ebp + value),
+            (Mnemonic::Sub, None, Some(value)) => ebp_before.map(|ebp| ebp - value),
+            _ => None,
+        };
+    } else if writes_ebp {
+        state.ebp = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Imports
+// ---------------------------------------------------------------------------
+
 /// Attribute the import slots of a PE i386 graph's calls and jumps, and
 /// record what the code of each direct callee shows about its interface.
 /// The warnings are evidence, not gaps: they mark nothing partial.
@@ -1404,7 +1966,7 @@ pub(crate) fn annotate(image: &Image, graph: &mut FunctionGraph, profile: Analys
     if !matches!(graph.format.as_str(), "pe" | "macho") || graph.architecture != "i386" {
         return;
     }
-    if profile == AnalysisProfile::I386CallerCleanup && image.info.format == "macho" {
+    if image.info.format == "macho" && profile == AnalysisProfile::I386CallerCleanup {
         resolve_virtual_calls(image, graph);
         account_indirect_calls(graph);
     }
@@ -1781,15 +2343,17 @@ fn summarize_uncached(
     };
     let platform_cdecl = image.info.format == "macho";
     let mut summary = if profile == AnalysisProfile::I386Abi {
-        summarize_graph_with(
-            &graph,
+        let rule = ReadRule::for_graphs(profile);
+        summarize_graph_for(
+            rule,
+            graph,
             &is_slot,
-            &import_pops,
+            &import_of,
             &mut nested_of,
             platform_cdecl,
         )
     } else {
-        summarize_with_returns_with(
+        summarize_with_returns_for(
             profile,
             graph,
             &is_slot,
@@ -1913,59 +2477,95 @@ pub(crate) fn summarize_graph(
     import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
 ) -> CalleeStack {
-    summarize_graph_with(graph, is_slot, import_pops, nested_of, false)
+    summarize_graph_for(rule, graph, is_slot, import_of, nested_of, false)
 }
 
 /// [`summarize_graph`] for an image whose platform ABI fixes the stack
 /// effect of every call: Darwin i386 calls are caller-clean, so an unknown
 /// callee removes nothing.
-fn summarize_graph_with(
+fn summarize_graph_for(
+    rule: ReadRule,
     graph: &FunctionGraph,
     is_slot: &dyn Fn(u64) -> bool,
-    import_pops: &dyn Fn(u64) -> Option<u16>,
+    import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
     platform_cdecl: bool,
 ) -> CalleeStack {
-    let mut summary = CalleeStack::default();
-    // Which nested callees take ECX or EDX, for the entry values a body
-    // hands on.
-    let mut forwarded: Vec<(u8, u64)> = Vec::new();
+    let mut summarize = |restores: Option<&Restores>| {
+        let modeled = HashMap::new();
+        summarize_calls(
+            rule,
+            graph,
+            is_slot,
+            import_of,
+            nested_of,
+            &modeled,
+            restores,
+            platform_cdecl,
+        )
+    };
+    let summary = summarize(None);
+    if rule == ReadRule::Outputs025
+        && matches!(&summary.pops, Err(reason) if reason == "depth-unknown")
+        && let Some(restores) = Restores::of(graph)
+    {
+        let restored = summarize(Some(&restores));
+        if restored.pops.is_ok() {
+            return CalleeStack {
+                restored: true,
+                ..restored
+            };
+        }
+    }
+    summary
+}
+
+/// [`summarize_graph`], with what the calls in `modeled` take, by address, and
+/// the stack pointer at the pops of `restores`.
+#[allow(clippy::too_many_arguments)]
+fn summarize_calls(
+    rule: ReadRule,
+    graph: &FunctionGraph,
+    is_slot: &dyn Fn(u64) -> bool,
+    import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
+    nested_of: &mut dyn FnMut(u64) -> CalleeStack,
+    modeled: &HashMap<u64, Takes>,
+    restores: Option<&Restores>,
+    platform_cdecl: bool,
+) -> CalleeStack {
+    let mut summary = CalleeStack {
+        reads: rule.no_words_read(),
+        ..CalleeStack::default()
+    };
+    // The entry values of ECX and EDX a body hands on to its callees.
+    let mut handed_on = 0;
     let mut factory = InstructionInfoFactory::new();
     let report = walk(
         rule,
         graph,
-        &mut |_record, instruction, state| {
-            if let Some(slot) = call_slot(instruction, state)
-                && let Some(pops) = import_pops(slot)
-            {
-                return CallStep::Pops(i64::from(pops));
-            }
-            if instruction.op0_kind() == OpKind::NearBranch32 {
-                let address = instruction.near_branch_target();
-                if address == instruction.next_ip() {
-                    // `call $+5`: a push of the next address.
-                    return CallStep::Pops(-4);
-                }
-                let callee = nested_of(address);
-                if callee.ecx || callee.edx {
-                    let mask = u8::from(callee.ecx) << 1 | u8::from(callee.edx) << 2;
-                    forwarded.push((mask & state.entry, address));
-                }
-                if callee.probe {
-                    return CallStep::Unknown;
-                }
-                if let Ok(pops) = callee.pops {
-                    return CallStep::Pops(i64::from(pops));
-                }
+        &mut |record, instruction, state| {
+            let takes = if let Some(takes) = modeled.get(&record.address) {
+                *takes
+            } else if let Some(import) = call_slot(instruction, state).and_then(import_of) {
+                Takes::import(rule, &import)
+            } else if instruction.op0_kind() != OpKind::NearBranch32 {
+                let mut takes = Takes::UNKNOWN;
                 if platform_cdecl {
-                    return CallStep::Pops(0);
+                    takes.step = CallStep::Pops(0);
                 }
-            }
-            if platform_cdecl {
-                CallStep::Pops(0)
+                takes
+            } else if instruction.near_branch_target() == instruction.next_ip() {
+                Takes::NEXT_ADDRESS
             } else {
-                CallStep::Unknown
-            }
+                let callee = nested_of(instruction.near_branch_target());
+                let mut takes = Takes::callee(rule, &callee);
+                if platform_cdecl && !callee.probe && callee.pops.is_err() {
+                    takes.step = CallStep::Pops(0);
+                }
+                takes
+            };
+            handed_on |= takes.entry_values(rule, state);
+            takes.step
         },
         &mut |record, instruction, state| {
             // Every path counts, one that never returns too: what an abort
@@ -2070,28 +2670,30 @@ fn summarize_with_returns(
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
     noreturn_slot: &dyn Fn(u64) -> bool,
 ) -> CalleeStack {
-    summarize_with_returns_with(
+    summarize_with_returns_for(
         profile,
         graph,
         is_slot,
-        import_pops,
+        import_of,
         nested_of,
         noreturn_slot,
         false,
     )
 }
 
-fn summarize_with_returns_with(
+#[allow(clippy::too_many_arguments)]
+fn summarize_with_returns_for(
     profile: AnalysisProfile,
     graph: &FunctionGraph,
     is_slot: &dyn Fn(u64) -> bool,
-    import_pops: &dyn Fn(u64) -> Option<u16>,
+    import_of: &dyn Fn(u64) -> Option<ImportEvidence>,
     nested_of: &mut dyn FnMut(u64) -> CalleeStack,
     noreturn_slot: &dyn Fn(u64) -> bool,
     platform_cdecl: bool,
 ) -> CalleeStack {
     let blocked = std::cell::Cell::new(false);
-    let mut summary = summarize_graph_with(
+    let mut summary = summarize_graph_for(
+        ReadRule::for_graphs(profile),
         graph,
         is_slot,
         &|slot| {
@@ -2495,30 +3097,6 @@ fn is_stack_probe(bytes: &[u8]) -> bool {
 // The stack walk
 // ---------------------------------------------------------------------------
 
-/// Where an object pointer came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ObjectOrigin {
-    /// The function's first stack argument (`this`).
-    This,
-    /// A pointer field loaded at this offset from `this`.
-    Field(i64),
-}
-
-/// What a register or a stack word holds on every path that reaches an
-/// instruction, for resolving i386 virtual calls and switch tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RegFact {
-    /// A pointer to an object, with where it came from.
-    Object(ObjectOrigin),
-    /// The vtable pointer loaded from that object.
-    Vtable(ObjectOrigin),
-    /// A constant 32-bit value.
-    Constant(u64),
-}
-
-/// The most entry-relative stack words one walk remembers.
-const MAX_STACK_FACTS: usize = 512;
-
 /// The state the walk follows at one instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct State {
@@ -2537,11 +3115,10 @@ pub(crate) struct State {
     /// The import slot each register was loaded from on every path, and
     /// the address of the load.
     slots: [Option<(u64, u64)>; 8],
-    /// The symbolic value each register holds on every path.
-    values: [Option<RegFact>; 8],
-    /// The symbolic value of each entry-relative stack word written on
-    /// every path.
-    memory: BTreeMap<i64, RegFact>,
+    /// The words of the frame ([`ReadRule::Outputs025`]).
+    frame: FrameWords,
+    /// Where the caller's registers are, in a walk with [`Restores`].
+    saves: Option<Box<Saves>>,
 }
 
 impl State {
@@ -2552,22 +3129,8 @@ impl State {
             holds: std::array::from_fn(|index| 1 << index),
             written_bytes: [0; 8],
             slots: [None; 8],
-            values: [None; 8],
-            memory: BTreeMap::new(),
-        }
-    }
-
-    /// Remember, or forget, the fact of one stack word.
-    fn remember(&mut self, offset: i64, value: Option<RegFact>) {
-        match value {
-            Some(value) => {
-                if self.memory.contains_key(&offset) || self.memory.len() < MAX_STACK_FACTS {
-                    self.memory.insert(offset, value);
-                }
-            }
-            None => {
-                self.memory.remove(&offset);
-            }
+            frame: FrameWords::default(),
+            saves: None,
         }
     }
 
@@ -2578,35 +3141,28 @@ impl State {
         let same = |a: Option<i64>, b: Option<i64>| if a == b { a } else { None };
         let mut slots = [None; 8];
         let mut written_bytes = [0; 8];
-        let mut values = [None; 8];
+        let mut holds = self.holds;
         for index in 0..8 {
             holds[index] |= other.holds[index];
             if self.slots[index] == other.slots[index] {
                 slots[index] = self.slots[index];
             }
-            if self.values[index] == other.values[index] {
-                values[index] = self.values[index];
-            }
             written_bytes[index] = self.written_bytes[index] & other.written_bytes[index];
         }
-        let memory = self
-            .memory
-            .iter()
-            .filter(|(offset, value)| other.memory.get(offset) == Some(value))
-            .map(|(offset, value)| (*offset, *value))
-            .collect();
-        (
-            Self {
-                esp: same(self.esp, other.esp),
-                ebp: same(self.ebp, other.ebp),
-                entry: self.entry | other.entry,
-                written_bytes,
-                slots,
-                values,
-                memory,
-            },
-            conflict,
-        )
+        let mut joined = Self {
+            esp: same(self.esp, other.esp),
+            ebp: same(self.ebp, other.ebp),
+            holds,
+            written_bytes,
+            slots,
+            frame: self.frame.join(&other.frame),
+            saves: (self.saves.as_ref().zip(other.saves.as_ref()))
+                .map(|(saves, other)| Box::new(saves.join(other))),
+        };
+        if joined.esp.is_none() {
+            joined.frame.forget();
+        }
+        (joined, conflict)
     }
 }
 
@@ -2737,7 +3293,8 @@ fn walk(
                 state.esp = None;
                 state.ebp = None;
                 state.slots = [None; 8];
-                state.values = [None; 8];
+                state.frame.forget();
+                state.saves = None;
                 last = None;
                 continue;
             };
@@ -2830,73 +3387,6 @@ fn walk(
 }
 
 /// The state after one instruction.
-/// The `[esp+N]` or `[ebp+N]` address an instruction reads, relative to
-/// the stack pointer at entry.
-fn stack_offset(state: &State, instruction: &Instruction) -> Option<i64> {
-    if instruction.memory_index() != Register::None {
-        return None;
-    }
-    let displacement = i64::from(instruction.memory_displacement32() as i32);
-    match instruction.memory_base() {
-        Register::ESP => state.esp?.checked_add(displacement),
-        Register::EBP => state.ebp?.checked_add(displacement),
-        _ => None,
-    }
-}
-
-/// The fact of a 32-bit immediate operand, or of one whose low 32 bits
-/// are an address or constant.
-fn immediate_fact(instruction: &Instruction, operand: u32) -> Option<RegFact> {
-    match instruction.op_kind(operand) {
-        OpKind::Immediate8
-        | OpKind::Immediate16
-        | OpKind::Immediate8to16
-        | OpKind::Immediate8to32
-        | OpKind::Immediate32
-        | OpKind::Immediate32to64 => Some(RegFact::Constant(u64::from(
-            instruction.immediate(operand) as u32,
-        ))),
-        OpKind::Immediate64 => Some(RegFact::Constant(instruction.immediate(operand))),
-        _ => None,
-    }
-}
-
-/// The fact of a `mov` source operand read as 32 bits.
-fn source_fact(instruction: &Instruction, values: &[Option<RegFact>; 8]) -> Option<RegFact> {
-    if instruction.op1_kind() == OpKind::Register && instruction.op1_register().size() == 4 {
-        return index_of(instruction.op1_register()).and_then(|source| values[source]);
-    }
-    immediate_fact(instruction, 1)
-}
-
-/// The fact of a 32-bit memory load: a stack word if its offset is known,
-/// else the vtable or field of an object pointer in the base register.
-fn load_fact(
-    state: &State,
-    instruction: &Instruction,
-    values: &[Option<RegFact>; 8],
-) -> Option<RegFact> {
-    if let Some(offset) = stack_offset(state, instruction) {
-        return state
-            .memory
-            .get(&offset)
-            .copied()
-            .or_else(|| (offset == 4).then_some(RegFact::Object(ObjectOrigin::This)));
-    }
-    if instruction.memory_index() != Register::None {
-        return None;
-    }
-    let displacement = i64::from(instruction.memory_displacement32() as i32);
-    let base = index_of(instruction.memory_base())?;
-    match values[base]? {
-        RegFact::Object(origin) if displacement == 0 => Some(RegFact::Vtable(origin)),
-        RegFact::Object(ObjectOrigin::This) if displacement > 0 => {
-            Some(RegFact::Object(ObjectOrigin::Field(displacement)))
-        }
-        _ => None,
-    }
-}
-
 fn transfer(
     rule: ReadRule,
     factory: &mut InstructionInfoFactory,
@@ -2970,10 +3460,6 @@ fn transfer_registers(
     if step.is_some() {
         written |= VOLATILE;
     }
-    let values_before = state.values;
-    let esp_before = state.esp;
-    let ebp_before = state.ebp;
-    state.entry &= !written;
     for index in 0..8 {
         if written & (1 << index) != 0 {
             state.holds[index] = 0;
@@ -2985,7 +3471,6 @@ fn transfer_registers(
         }
         if (written | partly) & (1 << index) != 0 {
             state.slots[index] = None;
-            state.values[index] = None;
         }
     }
     if instruction.mnemonic() == Mnemonic::Mov
@@ -2998,56 +3483,11 @@ fn transfer_registers(
     {
         state.slots[index] = Some((slot, address));
     }
-    match instruction.mnemonic() {
-        Mnemonic::Mov => {
-            if instruction.op0_kind() == OpKind::Register
-                && instruction.op0_register().size() == 4
-                && let Some(destination) = index_of(instruction.op0_register())
-            {
-                let value = if instruction.op1_kind() == OpKind::Memory {
-                    if instruction.memory_size().size() == 4 {
-                        load_fact(state, instruction, &values_before)
-                    } else {
-                        None
-                    }
-                } else {
-                    source_fact(instruction, &values_before)
-                };
-                state.values[destination] = value;
-            } else if instruction.op0_kind() == OpKind::Memory
-                && instruction.memory_size().size() == 4
-                && let Some(offset) = stack_offset(state, instruction)
-            {
-                state.remember(offset, source_fact(instruction, &values_before));
-            }
-        }
-        Mnemonic::Pop => {
-            if instruction.op0_kind() == OpKind::Register
-                && instruction.op0_register().size() == 4
-                && let Some(destination) = index_of(instruction.op0_register())
-            {
-                let value = esp_before.and_then(|esp| state.memory.get(&esp).copied());
-                state.values[destination] = value;
-            }
-        }
-        Mnemonic::Push => {
-            if let Some(esp) = esp_before {
-                let value = if instruction.op0_kind() == OpKind::Register
-                    && instruction.op0_register().size() == 4
-                {
-                    index_of(instruction.op0_register()).and_then(|source| values_before[source])
-                } else {
-                    immediate_fact(instruction, 0)
-                };
-                state.remember(esp - 4, value);
-            }
-        }
-        _ => {}
-    }
+
     // The stack and frame pointers.
+    let esp_before = state.esp;
+    let ebp_before = state.ebp;
     if let Some(step) = step {
-        let call_next = instruction.op0_kind() == OpKind::NearBranch32
-            && instruction.near_branch_target() == instruction.next_ip();
         state.esp = match step {
             CallStep::Pops(pops) => esp_before.map(|esp| esp + pops),
             CallStep::Frame { esp, ebp } => {
@@ -3056,14 +3496,6 @@ fn transfer_registers(
             }
             CallStep::Unknown => None,
         };
-        if call_next && let Some(esp) = state.esp {
-            state.remember(
-                esp,
-                Some(RegFact::Constant(
-                    instruction.next_ip() & u64::from(u32::MAX),
-                )),
-            );
-        }
         return;
     }
     match instruction.mnemonic() {
@@ -3341,6 +3773,7 @@ pub(crate) fn model_calls(
             // A frame helper no convention describes: its effect is
             // composed from its code instead.
             let straight = match target {
+                _ if platform_cdecl => None,
                 ControlTarget::Direct { address } if record.pe_import.is_none() => callees
                     .get(address)
                     .filter(|callee| {
@@ -3368,8 +3801,7 @@ pub(crate) fn model_calls(
     // stack pointer at the return address, and joins must agree. A frame
     // helper's call is composed with what the walk knows at it.
     let mut composed: HashMap<u64, Result<Vec<Effect>, String>> = HashMap::new();
-    let report = walk(
-        ReadRule::Before025,
+    let report = fact_walk(
         graph,
         &mut |record, instruction, state| match decisions.get(&record.address) {
             Some(Ok(Decision::Call(call))) if call.kind == I386Kind::StackProbe => {
@@ -3408,7 +3840,6 @@ pub(crate) fn model_calls(
         },
         &mut |_, _, _| {},
         &|_| false,
-        None,
     );
     let unbalanced = report
         .returns
@@ -3439,8 +3870,6 @@ pub(crate) fn model_calls(
                 (Err(reason), _) => vec![Effect::Call { target }, unmodeled(reason.clone())],
                 (Ok(Decision::Call(call)), None) => {
                     if platform_cdecl {
-                        // Darwin's ABI fixes the stack effect of every call;
-                        // only the argument count stays inferred.
                         instruction.status = LiftStatus::Exact;
                         exact += 1;
                     }
@@ -3668,9 +4097,6 @@ fn decide(
 ) -> Result<I386Call, String> {
     let words = |bytes: u16| u8::try_from(bytes / 4).ok();
     if platform_cdecl {
-        // Darwin's i386 ABI is caller-clean: every callee returns with a
-        // plain `ret`. The callee's stack reads still fix the argument
-        // count where its body was summarized.
         let callee = match target {
             ControlTarget::Direct { address } => callees.get(address),
             _ => None,
@@ -3695,9 +4121,6 @@ fn decide(
                     },
                 )
             }
-            // An indirect call has no callee to fix its argument count:
-            // Darwin's caller cleanup also removes alignment padding, so
-            // it is no count either. Its stored words stay heuristic.
             _ => (0, None, I386Basis::PlatformAbi),
         };
         return Ok(I386Call {
@@ -3709,6 +4132,8 @@ fn decide(
             callee_pops: pops,
             stack_words,
             basis,
+            reads: callee.and_then(|callee| callee.reads),
+            edx_alone: false,
         });
     }
     // An import, from its name or prototype.
@@ -3885,6 +4310,17 @@ fn decide(
 /// and what fixed it, `i386_stdcall 3 (callee ret 2, import prototype 1),
 /// i386_cdecl 1 (caller cleanup 1)`. `None` for any other first call, whose
 /// line stays as it was.
+pub(crate) fn platform_convention() -> CallConvention {
+    CallConvention::I386(I386Call {
+        kind: I386Kind::Cdecl,
+        callee_pops: 0,
+        stack_words: None,
+        basis: I386Basis::PlatformAbi,
+        reads: None,
+        edx_alone: false,
+    })
+}
+
 pub(crate) fn header_conventions(
     conventions: impl Iterator<Item = Option<CallConvention>>,
 ) -> Option<String> {
@@ -4069,17 +4505,6 @@ fn code_of(ir: &crate::ir::FunctionIr) -> u64 {
     code
 }
 
-/// The convention every Darwin i386 function and call uses: arguments on
-/// the stack, removed by the caller (`__cdecl`).
-pub(crate) fn platform_convention() -> CallConvention {
-    CallConvention::I386(I386Call {
-        kind: I386Kind::Cdecl,
-        callee_pops: 0,
-        stack_words: None,
-        basis: I386Basis::PlatformAbi,
-    })
-}
-
 /// The entry values of ECX and EDX that the function's own body reads,
 /// followed exactly as a callee's interface is (see [`summarize_graph`]): a
 /// push or zeroing idiom only saves a register, a write of some of the
@@ -4108,6 +4533,7 @@ fn entry_registers(
         &mut unknown,
         modeled,
         None,
+        false,
     );
     // EBP is the frame pointer. A prologue helper (MSVC's __SEH_prolog4,
     // __EH_prolog3) sets it with a call the walk does not model, so a read

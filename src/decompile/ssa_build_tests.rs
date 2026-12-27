@@ -2619,13 +2619,7 @@ fn bit_test_updates_and_system_calls_agree_with_the_evaluator() {
 
 #[test]
 fn system_calls_define_what_their_kernel_conventions_leave_undetermined() {
-    let access = |op| {
-        effect_access(
-            &Effect::X86System { op },
-            crate::ir::X86_CORE_IR_SCHEMA_VERSION,
-        )
-        .expect("modeled")
-    };
+    let access = |op| effect_access(&Effect::X86System { op }).expect("modeled");
     let reg = |root: &str| Variable::Register { root: root.into() };
     // Windows x64 system service: the volatile registers of the Microsoft
     // x64 convention, the flags and memory.

@@ -155,10 +155,14 @@ fn entry_offset_with(
         return None;
     }
     let value = function.values.get(id as usize)?;
+    let width = joins.as_ref().map_or(64, |joins| joins.width);
+    if value.bits != width {
+        return None;
+    }
     let signed = |constant: u128| -> Option<i128> {
-        match value.bits {
-            64 => Some(constant as u64 as i64 as i128),
+        match width {
             32 => Some(i128::from(constant as u32 as i32)),
+            64 => Some(i128::from(constant as u64 as i64)),
             _ => None,
         }
     };
@@ -1021,13 +1025,21 @@ pub fn indirect_tail_calls_after(
                 assumed: Vec::new(),
                 active: Vec::new(),
                 budget: MAX_STACK_JOINS,
-                width: 64,
+                width: if matches!(convention, CallConvention::I386(_)) {
+                    32
+                } else {
+                    64
+                },
             };
-            let offset = super::calls::entry_stack_offset(function, stack, sp)
-                .map(i128::from)
-                .or_else(|| {
-                    entry_offset_with(function, stack, sp, 0, pointers.then_some(&mut joins))
-                });
+            let offset = if matches!(convention, CallConvention::I386(_)) {
+                super::calls::entry_stack_offset(function, stack, sp)
+                    .map(i128::from)
+                    .or_else(|| {
+                        entry_offset_with(function, stack, sp, 0, pointers.then_some(&mut joins))
+                    })
+            } else {
+                entry_offset_with(function, stack, sp, 0, pointers.then_some(&mut joins))
+            };
             if offset != Some(0) {
                 continue;
             }

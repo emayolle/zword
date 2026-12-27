@@ -1666,10 +1666,10 @@ fn discover_core(
         && (image.fileset_header_range().is_none() || state.candidates.is_empty())
     {
         for range in &ranges {
-            if image.info.format == "macho" && range.start == 0 {
-                continue;
-            }
-            if !state.decoded.is_start(range.start) {
+            if !state.decoded.is_start(range.start)
+                && (policy.elf_header_starts || !elf_header::is_at(image, range.start))
+                && !(image.info.format == "macho" && range.start == 0)
+            {
                 state.candidate(
                     range.start,
                     CandidateConfidence::Speculative,

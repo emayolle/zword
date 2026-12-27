@@ -77,6 +77,141 @@ pub struct BuildOptions {
     /// intrinsics, so preserving the upper lanes cannot make an unrelated
     /// unknown register value live.
     pub x86_float_lanes: bool,
+    /// An ARM32 conversion from a fixed-point number reads the bits of its
+    /// register the number has, and no others (0.2.5 outputs,
+    /// `PassSet::OUTPUTS_025_LATER`).
+    pub arm32_part_reads: bool,
+    /// Keep a join of registers in which every path brings what a
+    /// Microsoft x64 call left in XMM0, or another known value, as a join
+    /// (0.2.5 outputs, `PassSet::WIN64_XMM0_JOINS`). Without it a join of
+    /// call results alone is one unknown of several causes, which is no
+    /// call's result.
+    pub win64_xmm0_joins: bool,
+    /// Tell apart the instructions of this processor that order the memory
+    /// accesses around them, and keep its fences as values (`memory_order`).
+    /// Without it nothing says that an access is more than a plain one.
+    pub memory_order: Option<Cpu>,
+    /// [`Function::late_float_results`], and at a return under the hard-float
+    /// AAPCS32 the entry value of another argument register in D1 to D3 is a
+    /// value the function moved there, and the issue names the register
+    /// (0.2.5 outputs, `left_floats`).
+    pub late_float_results: bool,
+    /// Load the memory operand of a 32-bit x86 divide, one-operand
+    /// multiply, bit count or SSE scalar operation as a value of its own,
+    /// which the operation reads as `X86_MEMORY_OPERAND` (0.2.5 outputs).
+    /// It is then a load like any other: it declares the stack argument it
+    /// reads and prints by the name of its slot. The memory destination of
+    /// a rotate through carry or a double shift, of 64-bit code too, is
+    /// loaded in the same way, and the result is stored to the same
+    /// address. Without it the text shows no operand at all.
+    pub x86_memory_operands: bool,
+}
+
+/// An x86 effect whose explicit memory operand is a value of its own.
+struct MemoryOperand {
+    /// The effect with the register `X86_MEMORY_OPERAND` as that operand.
+    effect: Effect,
+    address: EffectiveAddress,
+    bits: u16,
+}
+
+/// `effect` with the memory it rotates, shifts or tests a bit of, or else
+/// with the memory operand it reads, as a value.
+fn memory_operand(effect: &Effect) -> Option<MemoryOperand> {
+    let (Effect::X86RotateCarry {
+        destination: Location::Memory { address, bits },
+        ..
+    }
+    | Effect::X86DoubleShift {
+        destination: Location::Memory { address, bits },
+        ..
+    }
+    | Effect::X86BitTest {
+        target: Location::Memory { address, bits },
+        update: None,
+        ..
+    }) = effect
+    else {
+        return read_memory_operand(effect);
+    };
+    let loaded = loaded_operand(*bits)?;
+    let (address, bits) = (address.clone(), *bits);
+    let mut effect = effect.clone();
+    match &mut effect {
+        Effect::X86RotateCarry { destination, .. }
+        | Effect::X86DoubleShift { destination, .. }
+        | Effect::X86BitTest {
+            target: destination,
+            ..
+        } => *destination = loaded,
+        _ => return None,
+    }
+    Some(MemoryOperand {
+        effect,
+        address,
+        bits,
+    })
+}
+
+/// The register `X86_MEMORY_OPERAND` at the operand's width.
+fn loaded_operand(bits: u16) -> Option<Location> {
+    Some(Location::Register {
+        slice: RegisterSlice {
+            root: X86_MEMORY_OPERAND.into(),
+            low_bit: 0,
+            bits: u8::try_from(bits).ok()?,
+        },
+    })
+}
+
+/// [`memory_operand`] of an operand that is only read. Only for an address
+/// made of the registers of 32-bit code: the text of 64-bit code shows it.
+fn read_memory_operand(effect: &Effect) -> Option<MemoryOperand> {
+    let (Effect::X86Divide {
+        divisor: operand, ..
+    }
+    | Effect::X86WideMultiply {
+        multiplier: operand,
+        ..
+    }
+    | Effect::X86BitCount {
+        source: operand, ..
+    }
+    | Effect::X86Float {
+        source: operand, ..
+    }) = effect
+    else {
+        return None;
+    };
+    let Value::Read { location } = operand else {
+        return None;
+    };
+    let Location::Memory { address, bits } = location.as_ref() else {
+        return None;
+    };
+    let wide = |slice: &RegisterSlice| root_bits(&slice.root) != 32;
+    if address.address_bits == 64
+        || address.base.as_ref().is_some_and(wide)
+        || address.index.as_ref().is_some_and(wide)
+    {
+        return None;
+    }
+    let loaded = Value::Read {
+        location: Box::new(loaded_operand(*bits)?),
+    };
+    let (address, bits) = (address.clone(), *bits);
+    let mut effect = effect.clone();
+    match &mut effect {
+        Effect::X86Divide { divisor, .. } => *divisor = loaded,
+        Effect::X86WideMultiply { multiplier, .. } => *multiplier = loaded,
+        Effect::X86BitCount { source, .. } | Effect::X86Float { source, .. } => *source = loaded,
+        _ => return None,
+    }
+    Some(MemoryOperand {
+        effect,
+        address,
+        bits,
+    })
 }
 
 impl Default for BuildOptions {
@@ -89,6 +224,11 @@ impl Default for BuildOptions {
             aarch64_ccmp_flags: false,
             arm32_svc_registers: false,
             x86_float_lanes: false,
+            arm32_part_reads: false,
+            win64_xmm0_joins: false,
+            memory_order: None,
+            late_float_results: false,
+            x86_memory_operands: false,
         }
     }
 }
@@ -1115,6 +1255,10 @@ struct Lower<'s, S: Sink> {
     svc_registers: bool,
     /// `BuildOptions::x86_float_lanes`.
     x86_float_lanes: bool,
+    /// `BuildOptions::x86_memory_operands`.
+    x86_memory_operands: bool,
+    /// `BuildOptions::arm32_part_reads`.
+    part_reads: bool,
 }
 
 /// An add or subtract of two constants at `bits` whose A64 flags are
@@ -1166,7 +1310,6 @@ impl<S: Sink> Lower<'_, S> {
     fn conditional_compare(
         &mut self,
         effect: &Effect,
-        schema_version: u32,
         code: u8,
         op: BinaryOp,
         left: &Value,
@@ -1185,7 +1328,7 @@ impl<S: Sink> Lower<'_, S> {
         let Some((fixed_op, fixed_a, fixed_b)) =
             constant_nzcv(fallback, bits).filter(|_| code < 14)
         else {
-            return self.intrinsic_effect(effect, schema_version);
+            return self.intrinsic_effect(effect, 0);
         };
         let rule = |op| match op {
             BinaryOp::Add => FlagRule::Aarch64Add,
@@ -1904,6 +2047,7 @@ impl<S: Sink> Lower<'_, S> {
                     *bits,
                 )
             }
+
             Value::CountLeadingZeros { value, bits } => {
                 if !matches!(bits, 8 | 16 | 32 | 64) {
                     return Err(Stop::Malformed);
@@ -2380,7 +2524,7 @@ impl<S: Sink> Lower<'_, S> {
             modifier2: modifier2.clone(),
             destination: Some(slice.clone()),
         };
-        let (reads, writes) = effect_access(&checked, 0)?;
+        let (reads, writes) = effect_access(&checked)?;
         let retained_reads = if S::KEEPS_INTRINSICS { reads.len() } else { 0 };
         let mut read_vars = Vec::with_capacity(retained_reads);
         let mut args = Vec::with_capacity(retained_reads);
@@ -2607,7 +2751,39 @@ impl<S: Sink> Lower<'_, S> {
 
     /// Apply one IR effect to tracked state as an exact intrinsic.
     fn intrinsic_effect(&mut self, effect: &Effect, schema_version: u32) -> Result<(), Stop> {
-        let (mut reads, writes) = effect_access(effect, schema_version)?;
+        let operand = if self.x86_memory_operands {
+            memory_operand(effect)
+        } else {
+            None
+        };
+        match operand {
+            Some(operand) => {
+                let loaded = self.load_operand(&operand)?;
+                self.intrinsic_effect_with(&operand.effect, Some(loaded), schema_version)
+            }
+            None => self.intrinsic_effect_with(effect, None, schema_version),
+        }
+    }
+
+    /// The address of a memory operand and what it holds: the address is
+    /// computed once, also where the effect writes the operand.
+    fn load_operand(&mut self, operand: &MemoryOperand) -> Result<(Val, Val), Stop> {
+        check_load_width(operand.bits)?;
+        let address = self.address(&operand.address)?;
+        let value = self.load_at(address, operand.bits)?;
+        Ok((address, value))
+    }
+
+    /// [`Self::intrinsic_effect`] of an effect whose memory operand, if it
+    /// has one, is `loaded` from its address.
+    fn intrinsic_effect_with(
+        &mut self,
+        effect: &Effect,
+        loaded: Option<(Val, Val)>,
+        schema_version: u32,
+    ) -> Result<(), Stop> {
+        let is_operand = |variable: &Variable| *variable == register(X86_MEMORY_OPERAND);
+        let (mut reads, writes) = effect_access_for(effect, schema_version)?;
         if self.svc_registers
             && let Effect::Arm32System { op, name, .. } = effect
             && crate::gba::bios_effect_arguments(name).is_none()
@@ -2711,15 +2887,24 @@ impl<S: Sink> Lower<'_, S> {
         if !matches!(bits, 16 | 32 | 64) {
             return Err(Stop::Malformed);
         }
-        self.intrinsic_effect(
-            &Effect::X86BitTest {
-                target: target.clone(),
-                index: index.clone(),
-                update: None,
-                bits,
-            },
-            0,
-        )?;
+        let test = Effect::X86BitTest {
+            target: target.clone(),
+            index: index.clone(),
+            update: None,
+            bits,
+        };
+        // One load of a word in memory, for the test and for the update.
+        let operand = if self.x86_memory_operands {
+            memory_operand(&test)
+        } else {
+            None
+        };
+        let loaded = match &operand {
+            Some(operand) => Some(self.load_operand(operand)?),
+            None => None,
+        };
+        let test = operand.as_ref().map_or(&test, |operand| &operand.effect);
+        self.intrinsic_effect_with(test, loaded, 0)?;
         let old = match target {
             Location::Memory { bits: width, .. } if *width != bits => {
                 return Err(Stop::Malformed);
@@ -2970,16 +3155,9 @@ impl<S: Sink> Lower<'_, S> {
                 right,
                 bits,
                 fallback,
-            } if self.ccmp_flags => self.conditional_compare(
-                effect,
-                schema_version,
-                *code,
-                *op,
-                left,
-                right,
-                *bits,
-                *fallback,
-            ),
+            } if self.ccmp_flags => {
+                self.conditional_compare(effect, *code, *op, left, right, *bits, *fallback)
+            }
             Effect::Arm32Float {
                 op,
                 bits,
@@ -3518,7 +3696,23 @@ pub(crate) fn x86_float_valid(
     widths && integer && register
 }
 
-fn effect_access(
+/// Whether a one-operand multiply or a divide has the width of a general
+/// register of its code.
+fn valid_implicit_width(bits: u16, ia32: bool) -> bool {
+    matches!(bits, 8 | 16 | 32) || bits == 64 && !ia32
+}
+
+/// The variables an effect reads and writes; `None` for one that violates
+/// the IR's invariants.
+pub(super) fn registers_of(effect: &Effect) -> Option<(BTreeSet<Variable>, Vec<Variable>)> {
+    effect_access(effect).ok()
+}
+
+fn effect_access(effect: &Effect) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
+    effect_access_for(effect, 0)
+}
+
+fn effect_access_for(
     effect: &Effect,
     schema_version: u32,
 ) -> Result<(BTreeSet<Variable>, Vec<Variable>), Stop> {
@@ -3566,17 +3760,14 @@ fn effect_access(
             if !valid_implicit_width(*bits, *ia32) {
                 return Err(Stop::Malformed);
             }
-            let (accumulator, high) = if crate::ir::x86_32_register_schema(schema_version) {
-                ("eax", "edx")
-            } else {
-                ("rax", "rdx")
-            };
             value_reads([divisor], &mut reads)?;
-            reads.insert(register(accumulator));
-            writes.push(register(accumulator));
+            let rax = register(X86Implicit::A.root(*ia32));
+            reads.insert(rax.clone());
+            writes.push(rax);
             if *bits != 8 {
-                reads.insert(register(high));
-                writes.push(register(high));
+                let rdx = register(X86Implicit::D.root(*ia32));
+                reads.insert(rdx.clone());
+                writes.push(rdx);
             }
             writes.push(Variable::Flags);
         }
@@ -3640,20 +3831,16 @@ fn effect_access(
             if !valid_implicit_width(*bits, *ia32) {
                 return Err(Stop::Malformed);
             }
-            let (accumulator, high) = if crate::ir::x86_32_register_schema(schema_version) {
-                ("eax", "edx")
-            } else {
-                ("rax", "rdx")
-            };
             value_reads([multiplier], &mut reads)?;
-            reads.insert(register(accumulator));
-            writes.push(register(accumulator));
+            let rax = register(X86Implicit::A.root(*ia32));
+            reads.insert(rax.clone());
+            writes.push(rax);
             if *bits != 8 {
                 let rdx = register(X86Implicit::D.root(*ia32));
                 if *bits == 16 {
-                    reads.insert(register(high));
+                    reads.insert(rdx.clone());
                 }
-                writes.push(register(high));
+                writes.push(rdx);
             }
             writes.push(Variable::Flags);
         }
@@ -3956,12 +4143,6 @@ fn effect_access(
             if !valid_implicit_width(*element_bits, *ia32) || !repeat.valid_for(*op) {
                 return Err(Stop::Malformed);
             }
-            let (source, destination, count, accumulator) =
-                if crate::ir::x86_32_register_schema(schema_version) {
-                    ("esi", "edi", "ecx", "eax")
-                } else {
-                    ("rsi", "rdi", "rcx", "rax")
-                };
             let mut update = |root: &str, reads: &mut BTreeSet<Variable>| {
                 reads.insert(register(root));
                 writes.push(register(root));
@@ -3972,18 +4153,18 @@ fn effect_access(
             }
             reads.insert(Variable::Memory);
             if op.reads_source_index() {
-                update(source, &mut reads);
+                update(X86Implicit::Si.root(*ia32), &mut reads);
             }
             if op.reads_destination_index() {
-                update(destination, &mut reads);
+                update(X86Implicit::Di.root(*ia32), &mut reads);
             }
             if *repeat != X86Repeat::None {
-                update(count, &mut reads);
+                update(X86Implicit::C.root(*ia32), &mut reads);
             }
             if *op == X86StringOp::Load {
-                update(accumulator, &mut reads);
+                update(X86Implicit::A.root(*ia32), &mut reads);
             } else if op.reads_accumulator() {
-                reads.insert(register(accumulator));
+                reads.insert(register(X86Implicit::A.root(*ia32)));
             }
             if op.writes_memory() {
                 writes.push(Variable::Memory);
@@ -5097,6 +5278,8 @@ impl<'a> Builder<'a> {
                         ccmp_flags: self.options.aarch64_ccmp_flags,
                         svc_registers: self.options.arm32_svc_registers,
                         x86_float_lanes: self.options.x86_float_lanes,
+                        x86_memory_operands: self.options.x86_memory_operands,
+                        part_reads: self.options.arm32_part_reads,
                     }
                     .full(instruction, self.ir.schema_version);
                     match result {
@@ -5127,6 +5310,8 @@ impl<'a> Builder<'a> {
                         ccmp_flags: false,
                         svc_registers: false,
                         x86_float_lanes: false,
+                        x86_memory_operands: false,
+                        part_reads: false,
                     }
                     .unknown(instruction, reason);
                     match result {
@@ -6113,6 +6298,8 @@ impl<'a> Builder<'a> {
             let ccmp_flags = self.options.aarch64_ccmp_flags;
             let svc_registers = self.options.arm32_svc_registers;
             let x86_float_lanes = self.options.x86_float_lanes;
+            let x86_memory_operands = self.options.x86_memory_operands;
+            let part_reads = self.options.arm32_part_reads;
             let values = if unknowns != Unknowns::All {
                 Lower {
                     sink: self,
@@ -6124,6 +6311,8 @@ impl<'a> Builder<'a> {
                     ccmp_flags,
                     svc_registers,
                     x86_float_lanes,
+                    x86_memory_operands,
+                    part_reads,
                 }
                 .full(instruction, schema_version)
             } else if failed {
@@ -6137,6 +6326,8 @@ impl<'a> Builder<'a> {
                     ccmp_flags: false,
                     svc_registers: false,
                     x86_float_lanes: false,
+                    x86_memory_operands: false,
+                    part_reads: false,
                 }
                 .opaque(instruction, downgraded.unwrap_or("malformed effect"))
                 .map(|()| ControlValues::default())
@@ -6151,6 +6342,8 @@ impl<'a> Builder<'a> {
                     ccmp_flags: false,
                     svc_registers: false,
                     x86_float_lanes: false,
+                    x86_memory_operands: false,
+                    part_reads: false,
                 }
                 .unknown(instruction, downgraded.unwrap_or("unmodeled instruction"))
             };
