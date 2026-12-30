@@ -450,7 +450,7 @@ fn entry(root: &Path, binary_id: &str, listed: usize) -> Result<BinaryEntry> {
                         index_id,
                         summary: serde_json::json!({
                             "schema_version": metadata.schema_version,
-                            "includes_data_references": metadata.schema_version == 4,
+                            "includes_data_references": metadata.schema_version >= 4,
                             "sweep_id": metadata.sweep_id,
                             "status": metadata.status,
                             "graphs_indexed": metadata.coverage.graphs_indexed,

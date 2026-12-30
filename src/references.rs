@@ -593,13 +593,13 @@ impl Row {
             0 => ReferenceKind::Call,
             1 => ReferenceKind::Jump,
             2 => ReferenceKind::ConditionalBranch,
-            3 if (2..=4).contains(&schema_version) => ReferenceKind::JumpTable,
-            4 if (3..=4).contains(&schema_version) => ReferenceKind::ImportCall,
-            5 if (3..=4).contains(&schema_version) => ReferenceKind::ImportJump,
-            6 if schema_version == 4 => ReferenceKind::DataAddress,
-            7 if schema_version == 4 => ReferenceKind::DataRead,
-            8 if schema_version == 4 => ReferenceKind::DataWrite,
-            9 if schema_version == 4 => ReferenceKind::DataReadWrite,
+            3 if (2..=5).contains(&schema_version) => ReferenceKind::JumpTable,
+            4 if (3..=5).contains(&schema_version) => ReferenceKind::ImportCall,
+            5 if (3..=5).contains(&schema_version) => ReferenceKind::ImportJump,
+            6 if schema_version >= 4 => ReferenceKind::DataAddress,
+            7 if schema_version >= 4 => ReferenceKind::DataRead,
+            8 if schema_version >= 4 => ReferenceKind::DataWrite,
+            9 if schema_version >= 4 => ReferenceKind::DataReadWrite,
             _ => anyhow::bail!("invalid reference tag"),
         };
         let size = bytes[21];
@@ -609,7 +609,7 @@ impl Row {
             (1..=15).contains(&size)
                 && (graph as usize) < graph_count
                 && (!has_setup
-                    || (schema_version == 4
+                    || (schema_version >= 4
                         && kind.is_data()
                         && size == 4
                         && source >= 4
@@ -656,9 +656,11 @@ fn hex_bytes(bytes: &[u8]) -> String {
 /// set's code: whether [`DataDetector::reference`] looks for any.
 pub(crate) fn reads_data_references(isa: InstructionSet) -> bool {
     match isa {
-        InstructionSet::X86 | InstructionSet::Aarch64 | InstructionSet::Riscv(_) => true,
-        InstructionSet::X86_32
-        | InstructionSet::X86_16
+        InstructionSet::X86
+        | InstructionSet::X86_32
+        | InstructionSet::Aarch64
+        | InstructionSet::Riscv(_) => true,
+        InstructionSet::X86_16
         | InstructionSet::Arm32(_)
         | InstructionSet::MipsI
         | InstructionSet::R5900
@@ -675,6 +677,7 @@ pub(crate) fn reads_data_references(isa: InstructionSet) -> bool {
 #[derive(Default)]
 struct DataDetector {
     x86: x86_data::Detector,
+    last_graph: Option<u32>,
 }
 
 impl DataDetector {
@@ -686,24 +689,35 @@ impl DataDetector {
         graph: u32,
     ) -> Option<Row> {
         let record = &block.instructions[index];
-        if record.flow != "next" || !reads_data_references(isa) {
+        if !reads_data_references(isa) {
             return None;
         }
-        let found = match isa {
-            InstructionSet::X86 => self.x86.find(record),
-            InstructionSet::X86_32
-            | InstructionSet::X86_16
-            | InstructionSet::Arm32(_)
-            | InstructionSet::MipsI
-            | InstructionSet::R5900
-            | InstructionSet::Cell(_)
-            | InstructionSet::Power(_)
-            | InstructionSet::Sparc(_)
-            | InstructionSet::Avr
-            | InstructionSet::Xtensa => None,
-            InstructionSet::Mips(_) | InstructionSet::M68k(_) => None,
-            InstructionSet::Aarch64 => arm_data::find(block, index),
-            InstructionSet::Riscv(xlen) => riscv_data::find(block, index, xlen),
+        let found = if isa == InstructionSet::X86_32 {
+            if self.last_graph != Some(graph) {
+                self.x86.reset();
+                self.last_graph = Some(graph);
+            }
+            self.x86.find_32(record)
+        } else {
+            if record.flow != "next" {
+                return None;
+            }
+            match isa {
+                InstructionSet::X86 => self.x86.find(record),
+                InstructionSet::X86_16
+                | InstructionSet::Arm32(_)
+                | InstructionSet::MipsI
+                | InstructionSet::R5900
+                | InstructionSet::Cell(_)
+                | InstructionSet::Power(_)
+                | InstructionSet::Sparc(_)
+                | InstructionSet::Avr
+                | InstructionSet::Xtensa => None,
+                InstructionSet::Mips(_) | InstructionSet::M68k(_) => None,
+                InstructionSet::Aarch64 => arm_data::find(block, index),
+                InstructionSet::Riscv(xlen) => riscv_data::find(block, index, xlen),
+                InstructionSet::X86_32 => unreachable!(),
+            }
         }?;
         let mut bytes = found.bytes;
         if let Some(setup) = found.setup {
@@ -1036,6 +1050,9 @@ fn build_and_publish(
         });
         for (block, index, instruction) in instructions {
             let graph_index = graphs.len() as u32;
+            let data_row = data
+                .as_mut()
+                .and_then(|data| data.reference(block, index, isa, graph_index));
             let (flow, kind) = match instruction.flow.as_str() {
                 crate::analysis::MIPS_BEFORE_SLOT | crate::analysis::MIPS_LOCAL_CALL
                     if is_any_mips(isa) =>
@@ -1125,10 +1142,7 @@ fn build_and_publish(
                     continue;
                 }
                 _ => {
-                    if let Some(row) = data
-                        .as_mut()
-                        .and_then(|data| data.reference(block, index, isa, graph_index))
-                    {
+                    if let Some(row) = data_row {
                         if runs.received + rows.len() == limits.references {
                             coverage.stop_at(IndexBound::References, &limits);
                             break;
@@ -1201,7 +1215,7 @@ fn build_and_publish(
     };
     let metadata = ReferenceMetadata {
         schema_version: if include_data {
-            4
+            5
         } else if coverage.annotated_import_sites > 0 {
             3
         } else if coverage.resolved_table_sites == 0 {
@@ -1235,7 +1249,7 @@ fn build_and_publish(
 /// of an earlier version that says only `budget_limited` counts as stopped.
 fn replaces(new: &ReferenceMetadata, old: &ReferenceMetadata) -> bool {
     new.sweep_id == old.sweep_id
-        && (new.schema_version == 4) == (old.schema_version == 4)
+        && (new.schema_version >= 4) == (old.schema_version >= 4)
         && (!new.coverage.budget_limited || old.coverage.budget_limited)
 }
 
@@ -1354,7 +1368,7 @@ pub fn page_from(
     let isa = InstructionSet::for_format(&page.format, &page.architecture)
         .context("data reference architecture is unsupported")?;
     ensure!(
-        !matches!(isa, InstructionSet::X86_32 | InstructionSet::Arm32(_)),
+        !matches!(isa, InstructionSet::Arm32(_)),
         "static data references are unsupported for {}",
         page.architecture
     );
@@ -1880,7 +1894,7 @@ fn check_manifest(
                     .checked_add(coverage.annotated_import_sites)
                     .is_some_and(|sites| sites <= coverage.indirect_sites)
         }
-        4 => {
+        4 | 5 => {
             coverage.data_references <= total
                 && coverage.annotated_import_sites <= total
                 && coverage
@@ -1892,7 +1906,7 @@ fn check_manifest(
     };
     ensure!(
         valid_version
-            && (metadata.schema_version == 4 || coverage.data_references == 0)
+            && (metadata.schema_version >= 4 || coverage.data_references == 0)
             && metadata.binary_id == binary_id
             && graphs == coverage.graphs_indexed
             && graphs <= CAP_GRAPHS

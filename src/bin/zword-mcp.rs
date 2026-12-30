@@ -11236,7 +11236,7 @@ impl Zword {
             destructive_hint = false,
             open_world_hint = false
         ),
-        description = "Prefer find_string (no sweep or index needed). Answer which functions reference a string in one call. Selects strings with the same filters as search_strings, then lists the instructions that encode each string's first address, with source address, function_address, function_name when known, and the graph_artifact_id to read. Prerequisites: build_string_index, and a sweep indexed by build_reference_index with include_data: true. When that reference index is missing the result has status index_not_built and reference_index.state not_built or no_data_references with the calls to run. It is never an empty list in that case. references_state per string is found, none (a complete index has no such instruction), partial (none in an index that is not complete; references_note says what it leaves out), unmapped, index_not_built, or unsupported. Images of other architectures than x86-64, AArch64 and RISC-V return status unsupported, because the reference index records data references for these only. limit times max_references must not exceed 1024. Pointer arithmetic and functions the sweep has not published are not covered."
+        description = "Prefer find_string (no sweep or index needed). Answer which functions reference a string in one call. Selects strings with the same filters as search_strings, then lists the instructions that encode each string's first address, with source address, function_address, function_name when known, and the graph_artifact_id to read. Prerequisites: build_string_index, and a sweep indexed by build_reference_index with include_data: true. When that reference index is missing the result has status index_not_built and reference_index.state not_built or no_data_references with the calls to run. It is never an empty list in that case. references_state per string is found, none (a complete index has no such instruction), partial (none in an index that is not complete; references_note says what it leaves out), unmapped, index_not_built, or unsupported. Images of other architectures than x86-64, i386, AArch64 and RISC-V return status unsupported, because the reference index records data references for these only. limit times max_references must not exceed 1024. Pointer arithmetic and functions the sweep has not published are not covered."
     )]
     async fn find_string_references(
         &self,
@@ -20461,8 +20461,8 @@ mod tests {
                 .contains("select_macho_slice")
         );
 
-        // i386 graphs carry no data references, so the join says
-        // unsupported instead of "none".
+        // i386 graphs carry data references (absolute and PIC operands), so
+        // without a built index the join asks for one.
         structured(
             service
                 .build_string_index(Parameters(BuildStringIndexRequest {
@@ -20486,13 +20486,40 @@ mod tests {
             }
         };
         let users = structured(references(None, None).await);
-        assert_eq!(users["status"], "unsupported");
+        assert_eq!(users["status"], "index_not_built");
+        assert_eq!(users["reference_index"]["state"], "not_built");
+        assert_eq!(users["strings"][0]["string"]["address"], "0x8048120");
+        assert_eq!(users["strings"][0]["references_state"], "index_not_built");
+
+        // ARM graphs carry no data references, so the join says unsupported
+        // instead of "none".
+        let mut arm_bytes = native_fixtures::elf32();
+        arm_bytes[18..20].copy_from_slice(&40_u16.to_le_bytes()); // EM_ARM
+        let arm = import(&arm_bytes)?;
+        structured(
+            service
+                .build_string_index(Parameters(BuildStringIndexRequest {
+                    binary_id: arm.clone(),
+                }))
+                .await,
+        );
+        let arm_users = structured(
+            service
+                .find_string_references(Parameters(StringReferencesRequest {
+                    filter: string_filter(&arm, Some("Hello, elf32!")),
+                    reference_index_id: None,
+                    offset: None,
+                    limit: None,
+                    max_references: None,
+                }))
+                .await,
+        );
+        assert_eq!(arm_users["status"], "unsupported");
         assert_eq!(
-            users["reference_index"]["state"],
+            arm_users["reference_index"]["state"],
             "unsupported_architecture"
         );
-        assert_eq!(users["strings"][0]["string"]["address"], "0x8048120");
-        assert_eq!(users["strings"][0]["references_state"], "unsupported");
+        assert_eq!(arm_users["strings"][0]["references_state"], "unsupported");
 
         // 32 strings of 128 references each would be 4096 rows.
         let oversized = references(Some(32), Some(128)).await;

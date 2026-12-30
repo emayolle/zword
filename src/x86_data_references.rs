@@ -6,15 +6,18 @@ use iced_x86::{
 use crate::{analysis::InstructionRecord, ir::decode_hex_into};
 
 use super::{DataUse, ReferenceKind};
+use crate::x86_pic::Pic32;
 
 pub(super) struct Detector {
     instruction_info: InstructionInfoFactory,
+    pic: Pic32,
 }
 
 impl Default for Detector {
     fn default() -> Self {
         Self {
             instruction_info: InstructionInfoFactory::new(),
+            pic: Pic32::default(),
         }
     }
 }
@@ -58,6 +61,71 @@ impl Detector {
 }
 
 impl Detector {
+    pub(super) fn reset(&mut self) {
+        self.pic.reset();
+    }
+
+    /// A data reference of an i386 instruction, with the PIC base state
+    /// carried across the function's instructions. Advances the state for
+    /// every decoded instruction, including a `call $+5` and the `pop` that
+    /// takes its address.
+    pub(super) fn find_32(&mut self, record: &InstructionRecord) -> Option<DataUse> {
+        let flow = record.flow.as_str();
+        if !matches!(flow, "next" | "call" | "indirect_call") {
+            return None;
+        }
+        let size = record.size as usize;
+        let mut bytes = [0; 15];
+        if !(1..=bytes.len()).contains(&size)
+            || record.bytes.byte_len() != size
+            || decode_hex_into(&record.bytes, &mut bytes) != Some(size)
+        {
+            return None;
+        }
+        let mut decoder =
+            Decoder::with_ip(32, &bytes[..size], record.address, DecoderOptions::NONE);
+        let instruction = decoder.decode();
+        if instruction.is_invalid() || instruction.len() != size {
+            return None;
+        }
+        if flow != "next" {
+            self.pic.advance(&instruction, &mut self.instruction_info);
+            return None;
+        }
+        let found = self.data_use_32(&instruction, bytes);
+        self.pic.advance(&instruction, &mut self.instruction_info);
+        found
+    }
+
+    fn data_use_32(&mut self, instruction: &Instruction, bytes: [u8; 15]) -> Option<DataUse> {
+        if instruction.is_invalid()
+            || instruction.flow_control() != FlowControl::Next
+            || matches!(instruction.segment_prefix(), Register::FS | Register::GS)
+            || instruction.has_op_mask()
+        {
+            return None;
+        }
+        let memory_operand = instruction
+            .op_kinds()
+            .position(|kind| kind == OpKind::Memory)? as u32;
+        let target = if instruction.is_ip_rel_memory_operand() {
+            instruction.ip_rel_memory_address()
+        } else if instruction.memory_base() == Register::None
+            && instruction.memory_index() == Register::None
+        {
+            u64::from(instruction.memory_displacement32())
+        } else {
+            self.pic.memory_target(instruction)?
+        };
+        let kind = self.kind_of_memory(instruction, memory_operand)?;
+        Some(DataUse {
+            target,
+            kind,
+            bytes,
+            setup: None,
+        })
+    }
+
     /// How a fallthrough instruction uses its RIP-relative memory operand,
     /// if it has one that names a fixed data address.
     pub(super) fn kind(&mut self, instruction: &Instruction) -> Option<ReferenceKind> {
@@ -72,6 +140,14 @@ impl Detector {
         let memory_operand = instruction
             .op_kinds()
             .position(|kind| kind == OpKind::Memory)? as u32;
+        self.kind_of_memory(instruction, memory_operand)
+    }
+
+    fn kind_of_memory(
+        &mut self,
+        instruction: &Instruction,
+        memory_operand: u32,
+    ) -> Option<ReferenceKind> {
         Some(match instruction.mnemonic() {
             Mnemonic::Lea => ReferenceKind::DataAddress,
             // Cache management can name a cache line without accessing the operand as data.
@@ -172,5 +248,79 @@ mod tests {
         ] {
             assert!(detector.find(&instruction(address, bytes)).is_none());
         }
+    }
+
+    fn record(address: u64, bytes: &str, flow: &'static str) -> InstructionRecord {
+        InstructionRecord {
+            address,
+            size: (bytes.len() / 2) as u32,
+            bytes: crate::analysis::RecordBytes::from_hex(bytes).unwrap(),
+            text: String::new(),
+            flow: flow.into(),
+            successors: smallvec::SmallVec::new(),
+            jump_table: None,
+            go_call: None,
+            thumb_it: None,
+            pe_import: None,
+            xbe_kernel_import: None,
+        }
+    }
+
+    #[test]
+    fn i386_pic_base_resolves_lea_and_memory_uses() {
+        let mut detector = Detector::default();
+        // call $+5; pop ebx; lea eax, [ebx+0x1b]
+        assert!(
+            detector
+                .find_32(&record(0x1000, "e800000000", "call"))
+                .is_none()
+        );
+        assert!(detector.find_32(&record(0x1005, "5b", "next")).is_none());
+        let lea = detector
+            .find_32(&record(0x1006, "8d831b000000", "next"))
+            .expect("the PIC lea is a data address");
+        assert_eq!(lea.target, 0x1020);
+        assert_eq!(lea.kind, ReferenceKind::DataAddress);
+
+        // add ebx, 4; mov ecx, [ebx]
+        assert!(
+            detector
+                .find_32(&record(0x100c, "83c304", "next"))
+                .is_none()
+        );
+        let load = detector
+            .find_32(&record(0x100f, "8b0b", "next"))
+            .expect("the adjusted base resolves");
+        assert_eq!(load.target, 0x1009);
+        assert_eq!(load.kind, ReferenceKind::DataRead);
+
+        // A call preserves EBX: mov eax, [ebx] still resolves after it.
+        assert!(
+            detector
+                .find_32(&record(0x1011, "e800000000", "call"))
+                .is_none()
+        );
+        let after_call = detector
+            .find_32(&record(0x1016, "8b03", "next"))
+            .expect("EBX survives a cdecl call");
+        assert_eq!(after_call.target, 0x1009);
+
+        // Writing EBX drops the base.
+        assert!(
+            detector
+                .find_32(&record(0x1018, "bb78563412", "next"))
+                .is_none()
+        );
+        assert!(detector.find_32(&record(0x101d, "8b03", "next")).is_none());
+    }
+
+    #[test]
+    fn i386_absolute_memory_operands_are_data_references() {
+        let mut detector = Detector::default();
+        let row = detector
+            .find_32(&record(0x1000, "a120810408", "next"))
+            .expect("mov eax, [0x08048120]");
+        assert_eq!(row.target, 0x0804_8120);
+        assert_eq!(row.kind, ReferenceKind::DataRead);
     }
 }

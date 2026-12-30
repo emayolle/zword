@@ -6807,7 +6807,6 @@ fn noreturn_calls_by(
     catchable_weak: bool,
     target_evidence: &mut dyn FnMut(u64, &InstructionRecord) -> Option<TargetEvidence>,
 ) -> Vec<(u64, String, bool)> {
-    let literals = Literals::default();
     let mut found = Vec::new();
     for block in &graph.blocks {
         for (index, record) in block.instructions.iter().enumerate() {
@@ -7395,24 +7394,8 @@ impl Literals {
         constant_behind(image, mode, &loaded.certain, record)
     }
 
-    /// Why nothing continues after the call `record` of `graph`
-    /// ([`dead_fallthrough`]).
-    fn dead_site(
-        &self,
-        image: &Image,
-        graph: &FunctionGraph,
-        isa: InstructionSet,
-        record: &InstructionRecord,
-    ) -> Option<String> {
-        let next = record.address.checked_add(u64::from(record.size))?;
-        dead_fallthrough(image, isa, next).or_else(|| {
-            let constant = self.behind(image, graph, isa, record)?;
-            Some(format!("{CONSTANT_FOLLOWS_CALL}{constant:x}"))
-        })
-    }
-
     /// Whether code goes on after the call `record` of `graph`, as far as
-    /// [`Self::dead_site`] can tell.
+    /// [`dead_fallthrough`] can tell.
     fn continues_after(
         &self,
         image: &Image,
@@ -7616,6 +7599,7 @@ fn after_call(
 /// give a register its own value: `lea esi, [esi]` with a displacement of
 /// zero in one or four bytes, with or without an index of none, `lea edi,
 /// [edi]` alike, and `mov esi, esi`.
+#[cfg(test)]
 fn is_i386_padding(instruction: &iced_x86::Instruction) -> bool {
     use iced_x86::Register;
     let to = instruction.op0_register();

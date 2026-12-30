@@ -9,6 +9,8 @@
 //! - calls and jumps through a statically addressed pointer slot (an import
 //!   slot, a GOT entry, a function pointer variable);
 //! - x86 RIP-relative and absolute memory operands and `lea`;
+//! - i386 PIC operands based on the register a `call $+5; pop reg` (or
+//!   `mov reg, [esp]`) sets;
 //! - x86 immediates that equal a mapped address, in images that are not
 //!   position independent;
 //! - AArch64 `adr`, literal loads, and `adrp` paired with `add` or a load;
@@ -46,6 +48,7 @@ use crate::{
     image::{Image, MAX_MAPPED_BYTE_READ},
     nav_file::{self, Loaded, ReadOutcome, u32_at, u64_at},
     store::object_directory,
+    x86_pic::Pic32,
 };
 
 pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
@@ -61,12 +64,14 @@ pub const QUICK_REFS_SCHEMA_VERSION: u32 = 1;
 /// v4 of an i386, x86-64 or RISC-V image leaves out a call that only reads its own
 /// address (`analysis::only_reads_own_address`) from the function index of
 /// 0.2.5 on.
+/// v5 adds i386 PIC base-relative operands (`call $+5; pop reg`, then
+/// `[reg + disp32]` and `lea`).
 /// The rows belong to one function index, so none made before is read.
-pub const QUICK_REFS_PROFILE: &str = "quick-references-v4";
+pub const QUICK_REFS_PROFILE: &str = "quick-references-v5";
 const MAGIC: &[u8; 8] = b"ZWQREF01";
 const PARTIAL_MAGIC: &[u8; 8] = b"ZWQRPT01";
-pub(crate) const FILE_NAME: &str = "quick-references-v4.zwi";
-const PARTIAL_NAME: &str = "quick-references-v4.partial";
+pub(crate) const FILE_NAME: &str = "quick-references-v5.zwi";
+const PARTIAL_NAME: &str = "quick-references-v5.partial";
 /// Chained unwind records followed from one fragment to its function.
 const MAX_UNWIND_CHAIN: usize = 32;
 /// Exception directory rows read for the chained-parent table.
@@ -1095,9 +1100,10 @@ impl Scan<'_> {
     }
 }
 
-/// The statically known address of an x86 memory operand: RIP-relative, or
-/// a bare displacement with no base, index, or thread segment.
-fn x86_static_memory(instruction: &Instruction) -> Option<u64> {
+/// The statically known address of an x86 memory operand: RIP-relative, a
+/// bare displacement with no base, index, or thread segment, or an i386
+/// operand based on the PIC register.
+fn x86_static_memory(instruction: &Instruction, pic: Option<&Pic32>) -> Option<u64> {
     let has_memory =
         (0..instruction.op_count()).any(|op| instruction.op_kind(op) == OpKind::Memory);
     if !has_memory {
@@ -1106,10 +1112,13 @@ fn x86_static_memory(instruction: &Instruction) -> Option<u64> {
     if instruction.is_ip_rel_memory_operand() {
         return Some(instruction.ip_rel_memory_address());
     }
-    (instruction.memory_base() == Register::None
+    if instruction.memory_base() == Register::None
         && instruction.memory_index() == Register::None
-        && !matches!(instruction.memory_segment(), Register::FS | Register::GS))
-    .then(|| instruction.memory_displacement64())
+        && !matches!(instruction.memory_segment(), Register::FS | Register::GS)
+    {
+        return Some(instruction.memory_displacement64());
+    }
+    pic.and_then(|pic| pic.memory_target(instruction))
 }
 
 fn scan_x86(
@@ -1124,6 +1133,8 @@ fn scan_x86(
     // The register a `lea` last loaded an address into, the address, and
     // the instruction count then.
     let mut address_register: Option<(Register, u64, u32)> = None;
+    // i386 PIC base (`call $+5; pop reg`) state.
+    let mut pic = (bits == 32).then(Pic32::default);
     let mut count = 0_u32;
     while cursor < scan.end {
         let want = (scan.end - cursor).min(CodeWindow::BYTES as u64) as usize;
@@ -1144,6 +1155,9 @@ fn scan_x86(
             cursor = decoder.ip();
             if instruction.is_invalid() {
                 scan.coverage.invalid_instructions += 1;
+                if let Some(pic) = pic.as_mut() {
+                    pic.reset();
+                }
                 continue;
             }
             let source = instruction.ip();
@@ -1173,7 +1187,7 @@ fn scan_x86(
                 }
                 if instruction.mnemonic() == Mnemonic::Lea
                     && instruction.op0_kind() == OpKind::Register
-                    && let Some(address) = x86_static_memory(&instruction)
+                    && let Some(address) = x86_static_memory(&instruction, pic.as_ref())
                 {
                     address_register =
                         Some((instruction.op0_register().full_register(), address, count));
@@ -1198,7 +1212,7 @@ fn scan_x86(
             };
             let static_memory = |instruction: &Instruction| {
                 (bits != 16)
-                    .then(|| x86_static_memory(instruction))
+                    .then(|| x86_static_memory(instruction, pic.as_ref()))
                     .flatten()
             };
             match instruction.flow_control() {
@@ -1264,6 +1278,9 @@ fn scan_x86(
                         }
                     }
                 }
+            }
+            if let Some(pic) = pic.as_mut() {
+                pic.advance(&instruction, info);
             }
         }
         scan.coverage.bytes_decoded += cursor - before;
@@ -2930,7 +2947,8 @@ pub fn build(
                  to a mapped address when the image base is at or above 0x10000"
             }
             Some(InstructionSet::X86_32) => {
-                "i386: absolute memory operands and immediates equal to a mapped address"
+                "i386: absolute memory operands, PIC operands based on the register a \
+                 call $+5; pop/mov [esp] sets, and immediates equal to a mapped address"
             }
             Some(InstructionSet::X86_16) => {
                 "16-bit NE: near calls and jumps within their segment's 64 KiB window, and internal \
@@ -2996,7 +3014,14 @@ pub fn build(
     )?;
     let _ = std::fs::remove_file(directory.join(PARTIAL_NAME));
     // Files of the earlier profile are never read again.
-    for stale in ["quick-references-v2.zwi", "quick-references-v2.partial"] {
+    for stale in [
+        "quick-references-v2.zwi",
+        "quick-references-v2.partial",
+        "quick-references-v3.zwi",
+        "quick-references-v3.partial",
+        "quick-references-v4.zwi",
+        "quick-references-v4.partial",
+    ] {
         let _ = std::fs::remove_file(directory.join(stale));
     }
     progress(1.0);
@@ -3186,6 +3211,40 @@ pub(crate) mod tests {
         // st_size of the `main` entry: .symtab at 0x300, third entry.
         bytes[0x300 + 48 + 16..0x300 + 48 + 24].copy_from_slice(&13_u64.to_le_bytes());
         bytes
+    }
+
+    /// `fixtures::elf32()` with an i386 PIC `call $+5; pop ebx; lea`
+    /// of `0x0804_8120` ("Hello, elf32!"):
+    ///
+    /// | address    | bytes          | instruction                 |
+    /// |------------|----------------|-----------------------------|
+    /// | 0x08048100 | e8 00 00 00 00 | call $+5                    |
+    /// | 0x08048105 | 5b             | pop ebx                     |
+    /// | 0x08048106 | 8d 83 1b 00 00 00 | lea eax, [ebx+0x1b]      |
+    /// | 0x0804810c | c3             | ret                         |
+    fn elf32_with_pic_reference() -> Vec<u8> {
+        let mut bytes = fixtures::elf32();
+        let code = [
+            0xe8, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x8d, 0x83, 0x1b, 0x00, 0x00, 0x00, 0xc3,
+        ];
+        bytes[0x100..0x100 + code.len()].copy_from_slice(&code);
+        bytes[0x200 + 40 + 20..0x200 + 40 + 24].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        bytes[0x140 + 16 + 8..0x140 + 16 + 12].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn i386_pic_base_resolves_lea_and_memory_operands() {
+        let built = prepare("qrefs-i386-pic", &elf32_with_pic_reference());
+        let refs = ready(&built);
+        assert!(refs.header.data_reference_model.contains("call $+5"));
+        let (total, rows) = refs.references_to(0x0804_8120, 0x0804_8121, 0, 16);
+        assert_eq!(total, 1);
+        let row = rows
+            .iter()
+            .find(|row| row.source == 0x0804_8106)
+            .unwrap_or_else(|| panic!("no lea at 0x08048106: {rows:?}"));
+        assert_eq!(row.kind, RefKind::DataAddress);
     }
 
     /// `jal ra,.+4` is the call of no function, unless one is declared there.

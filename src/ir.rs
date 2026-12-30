@@ -123,14 +123,6 @@ pub(crate) const AARCH64_PE_GAPS_IR_SCHEMA_VERSION: u32 = 60;
 /// the evidence `crate::x86_32_abi` reads (`CallConvention::I386`).
 pub(crate) const I386_ABI_IR_SCHEMA_VERSION: u32 = 49;
 
-/// Whether an IR schema names x86 32-bit general registers as whole 32-bit
-/// roots (`eax`, not the low half of `rax`).
-pub(crate) const fn x86_32_register_schema(schema_version: u32) -> bool {
-    matches!(
-        schema_version,
-        I386_IR_SCHEMA_VERSION..=I386_SEGMENT_IR_SCHEMA_VERSION | I386_ABI_IR_SCHEMA_VERSION
-    )
-}
 /// ARM32 register calls (`BLX Rm`), register branches other than returns
 /// (`BX Rm`), Thumb table branches (`TBB`, `TBH`), loads of PC from a jump
 /// table (`LDR PC, [Rn, Rm, LSL #n]`, `LDR PC, [Rn, #imm]`) and 16-bit

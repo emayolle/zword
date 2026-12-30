@@ -2091,8 +2091,8 @@ const BUILD_REFERENCES: &str = "Run prepare_sweep, then run_sweep_slice until pe
 const REPLACED_INDEX_RETRIES: usize = 3;
 
 const UNSUPPORTED_REFERENCES: &str = "The reference index records data references for x86-64, \
-     AArch64 and RISC-V code only, so the users of a string in this image cannot be listed. Look \
-     for the string's address in the pseudocode or instructions of candidate functions \
+     i386, AArch64 and RISC-V code only, so the users of a string in this image cannot be listed. \
+     Look for the string's address in the pseudocode or instructions of candidate functions \
      (decompile_at, read_function).";
 
 /// Whether the reference index has no data references for the code of an
@@ -2169,7 +2169,7 @@ pub fn find_data_reference_index(root: &Path, binary_id: &str) -> Result<Referen
                     index.index_id.clone(),
                 )
             };
-            if index.metadata.schema_version == 4
+            if index.metadata.schema_version >= 4
                 && best.as_ref().is_none_or(|best| rank(&index) < rank(best))
             {
                 best = Some(index);
@@ -2236,7 +2236,7 @@ pub fn references_to_strings(
         },
         Some(index_id) => {
             let index = references::describe(root, binary_id, index_id)?;
-            if index.metadata.schema_version == 4 {
+            if index.metadata.schema_version >= 4 {
                 ReferenceIndexSummary {
                     state: ReferenceIndexState::Ready,
                     index: Some(index),
@@ -3237,6 +3237,8 @@ mod tests {
             ("elf", "x86_64"),
             ("pe", "x86_64"),
             ("macho", "x86_64"),
+            ("elf", "i386"),
+            ("pe", "i386"),
             ("elf", "aarch64"),
             ("macho", "aarch64"),
             ("elf", "riscv64"),
@@ -3248,8 +3250,6 @@ mod tests {
             );
         }
         for (format, architecture) in [
-            ("elf", "i386"),
-            ("pe", "i386"),
             (crate::ne::FORMAT, "x86_16"),
             ("elf", "arm"),
             ("raw_firmware", "arm"),
@@ -3398,33 +3398,23 @@ mod tests {
     }
 
     #[test]
-    fn string_users_are_unsupported_for_instruction_sets_without_data_references() {
+    fn i386_string_references_are_indexed() {
         use crate::{discovery::DiscoveryLimits, sweep};
 
+        let mut bytes = fixtures::elf32();
+        // lea eax, [0x08048120]; ret  (the absolute address of "Hello, elf32!")
+        let code = [0x8d, 0x05, 0x20, 0x81, 0x04, 0x08, 0xc3];
+        bytes[0x100..0x100 + code.len()].copy_from_slice(&code);
+        // .text section size (section header 1) and the `start` symbol's size.
+        bytes[0x200 + 40 + 20..0x200 + 40 + 24].copy_from_slice(&7_u32.to_le_bytes());
+        bytes[0x140 + 16 + 8..0x140 + 16 + 12].copy_from_slice(&7_u32.to_le_bytes());
         let scratch = fixtures::Scratch::new("strings-xref-i386");
         let root = &scratch.0;
-        let (binary_id, index) = built(root, &fixtures::elf32());
+        let (binary_id, index) = built(root, &bytes);
         let query = StringQuery {
             contains: Some("Hello, elf32!".to_owned()),
             ..StringQuery::default()
         };
-        let join = || {
-            references_to_strings(root, &binary_id, &index.index_id, None, &query, 0, 4, 8).unwrap()
-        };
-        let before = join();
-        assert_eq!(before.status, "unsupported");
-        assert_eq!(
-            before.reference_index.state,
-            ReferenceIndexState::UnsupportedArchitecture
-        );
-        assert!(before.reference_index.next.unwrap().contains("x86-64"));
-        assert_eq!(
-            before.strings[0].references_state,
-            StringReferenceState::Unsupported
-        );
-
-        // Even a data-reference index for this image holds no data rows, so
-        // "none" would wrongly read as "no function uses the string".
         let limits = DiscoveryLimits {
             max_scan_bytes: 0,
             ..DiscoveryLimits::default()
@@ -3437,23 +3427,33 @@ mod tests {
         {}
         let data =
             references::build_with_options(root, &binary_id, &prepared.sweep_id, true).unwrap();
-        assert_eq!(data.metadata.coverage.data_references, 0);
-        let after = join();
-        assert_eq!(after.status, "unsupported");
+        assert_eq!(data.metadata.schema_version, 5);
+        assert_eq!(data.metadata.coverage.data_references, 1);
+        let page = references_to_strings(root, &binary_id, &index.index_id, None, &query, 0, 4, 8)
+            .unwrap();
         assert_eq!(
-            after.strings[0].references_state,
-            StringReferenceState::Unsupported
+            page.strings[0].references_state,
+            StringReferenceState::Found
         );
-        assert!(after.strings[0].references.is_empty());
-        assert_eq!(after.references_note, None);
+        assert_eq!(page.strings[0].reference_total, 1);
+        assert_eq!(page.strings[0].references[0].reference.source, 0x0804_8100);
+        assert_eq!(
+            page.strings[0].references[0].reference.kind,
+            references::ReferenceKind::DataAddress
+        );
+    }
 
-        // MIPS code has none either. The answer does not ask for an index that
-        // could not hold any.
+    #[test]
+    fn string_users_are_unsupported_for_instruction_sets_without_data_references() {
+        let scratch = fixtures::Scratch::new("strings-xref-mips");
         let mut mips = fixtures::elf32();
         mips[18] = 8; // EM_MIPS
-        let scratch = fixtures::Scratch::new("strings-xref-mips");
         let (binary_id, index) = built(&scratch.0, &mips);
         assert!(index.metadata.architecture.starts_with("mips"));
+        let query = StringQuery {
+            contains: Some("Hello, elf32!".to_owned()),
+            ..StringQuery::default()
+        };
         let page = references_to_strings(
             &scratch.0,
             &binary_id,
@@ -3466,6 +3466,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(page.status, "unsupported");
+        assert_eq!(
+            page.reference_index.state,
+            ReferenceIndexState::UnsupportedArchitecture
+        );
+        assert!(page.reference_index.next.unwrap().contains("x86-64"));
         assert_eq!(
             page.strings[0].references_state,
             StringReferenceState::Unsupported

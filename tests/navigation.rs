@@ -620,7 +620,8 @@ fn unsupported_and_partial_states_are_explicit_from_the_cli() {
     let scratch = fixtures::Scratch::new("cli-states");
     let store = &scratch.0;
 
-    // i386 code has no data references in the reference index.
+    // i386 code has data references (absolute and PIC operands), so a binary
+    // without a data-reference index is not called unsupported.
     let elf32 = import(store, &fixtures::elf32());
     let strings = ok(store, &["strings", &elf32, "--query", "Hello, elf32!"]);
     assert_eq!(strings["index"]["architecture"], "i386");
@@ -629,6 +630,15 @@ fn unsupported_and_partial_states_are_explicit_from_the_cli() {
         store,
         &["strings-xrefs", &elf32, "--query", "Hello, elf32!"],
     );
+    assert_eq!(users["status"], "index_not_built");
+    assert_eq!(users["reference_index"]["state"], "not_built");
+    assert_eq!(users["strings"][0]["references_state"], "index_not_built");
+
+    // ARM code has no data references in the reference index.
+    let mut arm = fixtures::elf32();
+    arm[18..20].copy_from_slice(&40_u16.to_le_bytes()); // EM_ARM
+    let arm = import(store, &arm);
+    let users = ok(store, &["strings-xrefs", &arm, "--query", "Hello, elf32!"]);
     assert_eq!(users["status"], "unsupported");
     assert_eq!(
         users["reference_index"]["state"],

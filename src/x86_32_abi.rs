@@ -1519,6 +1519,7 @@ enum FactExitKind {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 struct FactExit {
     kind: FactExitKind,
     esp: Option<i64>,
@@ -2470,6 +2471,7 @@ impl ReadRule {
 
 /// The summary of one traversed callee. `import_of` gives what is known of
 /// an import slot's callee, `nested_of` the summary of a direct callee.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn summarize_graph(
     rule: ReadRule,
     graph: &FunctionGraph,
