@@ -7224,6 +7224,7 @@ fn noreturn_calls_by(
     catchable_weak: bool,
     target_evidence: &mut dyn FnMut(u64, &InstructionRecord) -> Option<TargetEvidence>,
 ) -> Vec<(u64, String, bool)> {
+    let literals = Literals::default();
     let mut found = Vec::new();
     for block in &graph.blocks {
         for (index, record) in block.instructions.iter().enumerate() {
@@ -7249,14 +7250,15 @@ fn noreturn_calls_by(
                         }
                         let (reason, needs_call_site) = target_evidence(target, record)?;
                         let evidence = if needs_call_site {
-                            let next = address.checked_add(u64::from(record.size))?;
-                            match dead_fallthrough(image, isa, next) {
-                                Some(fallthrough) => format!(
-                                    "{NORETURN_WARNING_PREFIX}call at 0x{address:x} to 0x{target:x}: {reason}, and {fallthrough}"
+                            match literals.dead_site(image, graph, isa, record) {
+                                Some(site) => format!(
+                                    "{NORETURN_WARNING_PREFIX}call at 0x{address:x} to 0x{target:x}: {reason}, and {site}"
                                 ),
                                 None if image.info.format == "macho"
                                     && image.info.architecture == "i386"
-                                    && next_declared_start_soon(image, next) =>
+                                    && address
+                                        .checked_add(u64::from(record.size))
+                                        .is_some_and(|next| next_declared_start_soon(image, next)) =>
                                 {
                                     format!(
                                         "{NORETURN_WARNING_PREFIX}call at 0x{address:x} to 0x{target:x}: {reason}, and a declared function starts after the call"
@@ -7829,8 +7831,24 @@ impl Literals {
         constant_behind(image, mode, &loaded.certain, record)
     }
 
+    /// Why nothing continues after the call `record` of `graph`
+    /// ([`dead_fallthrough`]).
+    fn dead_site(
+        &self,
+        image: &Image,
+        graph: &FunctionGraph,
+        isa: InstructionSet,
+        record: &InstructionRecord,
+    ) -> Option<String> {
+        let next = record.address.checked_add(u64::from(record.size))?;
+        dead_fallthrough(image, isa, next).or_else(|| {
+            let constant = self.behind(image, graph, isa, record)?;
+            Some(format!("{CONSTANT_FOLLOWS_CALL}{constant:x}"))
+        })
+    }
+
     /// Whether code goes on after the call `record` of `graph`, as far as
-    /// [`dead_fallthrough`] can tell.
+    /// [`Self::dead_site`] can tell.
     fn continues_after(
         &self,
         image: &Image,
@@ -7914,6 +7932,9 @@ fn after_call(
                         return Some(AfterCall::Trap(cursor));
                     }
                     Mnemonic::Nop if instruction.len() != 0 => offset += instruction.len() as u64,
+                    _ if settles_i386_calls(image) && is_i386_padding(&instruction) => {
+                        offset += instruction.len() as u64;
+                    }
                     // Caller stack cleanup the compiler emitted after a
                     // call it proved does not return, then padding or the
                     // next function. No path through it returns here.
@@ -8037,7 +8058,6 @@ fn after_call(
 /// give a register its own value: `lea esi, [esi]` with a displacement of
 /// zero in one or four bytes, with or without an index of none, `lea edi,
 /// [edi]` alike, and `mov esi, esi`.
-#[cfg(test)]
 fn is_i386_padding(instruction: &iced_x86::Instruction) -> bool {
     use iced_x86::Register;
     let to = instruction.op0_register();
