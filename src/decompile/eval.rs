@@ -368,6 +368,17 @@ pub fn flags(
                 ..FlagsValue::default()
             }
         }
+        FlagRule::X86UnsignedMultiply => {
+            let over = (left & all)
+                .checked_mul(right & all)
+                .is_none_or(|product| product & !all != 0);
+            FlagsValue {
+                cf: Some(over),
+                of: Some(over),
+                ..FlagsValue::default()
+            }
+        }
+        FlagRule::X86Undefined => FlagsValue::default(),
         FlagRule::X86Rotate => {
             let count = right & count_mask;
             let preserved = FlagsValue {
@@ -1924,10 +1935,14 @@ impl Machine {
                 X86SystemOp::UndefinedOpcode | X86SystemOp::FastFail => {
                     staged.controls.push(Control::Trap)
                 }
-                X86SystemOp::Breakpoint | X86SystemOp::Halt => {}
+                X86SystemOp::Breakpoint | X86SystemOp::Halt | X86SystemOp::DosExit { .. } => {}
+                X86SystemOp::DosString { .. } => {
+                    return unmodeled("a string instruction of 16-bit code");
+                }
                 // The bounded opaque effect the lifter pairs with SYSCALL
-                // lists every location the system call may change.
-                X86SystemOp::Syscall => {}
+                // and with a DOS interrupt lists every location the call
+                // may change.
+                X86SystemOp::Syscall | X86SystemOp::DosInterrupt { .. } => {}
                 // What the kernel leaves in the registers its convention
                 // lets it define is not determined by the IR.
                 X86SystemOp::WindowsSystemCall | X86SystemOp::LinuxSystemCall => {
@@ -2231,6 +2246,7 @@ impl Machine {
         }
         let effects = instruction.effects.as_slice();
         let has = |test: fn(&Effect) -> bool| effects.iter().any(test);
+        let dos_call = crate::ir::dos_call(effects);
         let bounded = has(|effect| matches!(effect, Effect::BoundedOpaque { .. }))
             && !has(|effect| {
                 matches!(
@@ -2262,7 +2278,7 @@ impl Machine {
             {
                 Unknowns::Call(*convention)
             }
-            _ if bounded => Unknowns::Bounded,
+            _ if bounded || dos_call => Unknowns::Bounded,
             _ if instruction.status != LiftStatus::Exact
                 && !crate::ir::mips_divide_partial(instruction)
                 && !crate::ir::r5900_float_memory_partial(instruction) =>
@@ -2272,7 +2288,8 @@ impl Machine {
             _ => Unknowns::None,
         };
         if staged.conflict
-            || has(|effect| matches!(effect, Effect::Opaque { .. } | Effect::Call { .. }))
+            || !dos_call
+                && has(|effect| matches!(effect, Effect::Opaque { .. } | Effect::Call { .. }))
             || (has(|effect| matches!(effect, Effect::AbiCall { .. }))
                 && unknowns == Unknowns::None)
         {
@@ -3780,7 +3797,9 @@ pub fn run_ir_with_image(
                     matches!(
                         effect,
                         Effect::X86System {
-                            op: X86SystemOp::Breakpoint | X86SystemOp::Halt
+                            op: X86SystemOp::Breakpoint
+                                | X86SystemOp::Halt
+                                | X86SystemOp::DosExit { .. }
                         } | Effect::Call { .. }
                             | Effect::AbiCall { .. }
                     )
