@@ -12973,7 +12973,9 @@ mod tests {
             assert_eq!(status, LiftStatus::Opaque, "schema {schema}");
             assert!(
                 matches!(effects.as_slice(), [Effect::BoundedOpaque { registers, .. }]
-                    if registers.len() == 1 && registers[0] == "xmm1"),
+                    if registers.len() == 2
+                        && registers[0] == "xmm1"
+                        && registers[1] == "ymm1"),
                 "schema {schema}: {effects:?}"
             );
         }

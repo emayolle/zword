@@ -2441,6 +2441,16 @@ impl Expression<'_> {
                 let addend = self.value(addend);
                 format!("packed_float_fused_{op:?}{bits}({lane_bits}, {left}, {right}, {addend})")
             }
+            Value::PackedFloatConvert {
+                op,
+                bits,
+                low,
+                high,
+            } => {
+                let low = self.value(low);
+                let high = self.value(high);
+                format!("packed_float_convert_{op:?}{bits}({low}, {high})")
+            }
             Value::Select {
                 condition,
                 when_true,

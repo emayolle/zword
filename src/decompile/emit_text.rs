@@ -5380,33 +5380,53 @@ impl Printer<'_> {
         let mut first = true;
         match source {
             IrValue::Read { location } => match location.as_ref() {
-                Location::Register { slice } if slice.low_bit == 0 => {
+                Location::Register { slice } => {
                     if let Some(arg) = read_of(&register(slice)) {
                         if separate {
                             line.text.push_str(", ");
                         }
                         line.text.push_str(label);
-                        let loaded = slice.root == X86_MEMORY_OPERAND && self.bits(arg) == bits;
-                        if !loaded && (bits < 64 || self.bits(arg) > bits) {
-                            // The register as a zero-extension printed in
-                            // place: its low bits are the extended value's
-                            // when that value is no wider than the count.
-                            let narrow = match function.value(arg).op {
-                                Op::Ext { signed: false, v }
-                                    if self.tree.var(arg).is_none() && self.bits(v) <= bits =>
-                                {
-                                    v
-                                }
-                                _ => arg,
-                            };
-                            // An operand that prints its own cast to the
-                            // count's width needs no second one.
-                            if !self.prints_cast_to(narrow, bits) {
+                        if slice.low_bit != 0 {
+                            // High half of a 128-bit root, such as the second
+                            // half of an XMM source of a 256-bit conversion.
+                            if bits < 64 || self.bits(arg) > bits {
                                 self.cast(line, arg, &type_name(bits));
                             }
-                            self.operand(line, narrow, UNARY);
+                            line.text.push('(');
+                            self.operand(line, arg, UNARY);
+                            line.text.push(' ');
+                            let effect = function.value(id);
+                            self.token(
+                                line,
+                                ">>",
+                                TokenKind::Operator,
+                                effect.origin,
+                                effect.basis,
+                            );
+                            let _ = write!(line.text, " {})", slice.low_bit);
                         } else {
-                            self.operand(line, arg, TERNARY + 1);
+                            let loaded = slice.root == X86_MEMORY_OPERAND && self.bits(arg) == bits;
+                            if !loaded && (bits < 64 || self.bits(arg) > bits) {
+                                // The register as a zero-extension printed in
+                                // place: its low bits are the extended value's
+                                // when that value is no wider than the count.
+                                let narrow = match function.value(arg).op {
+                                    Op::Ext { signed: false, v }
+                                        if self.tree.var(arg).is_none() && self.bits(v) <= bits =>
+                                    {
+                                        v
+                                    }
+                                    _ => arg,
+                                };
+                                // An operand that prints its own cast to the
+                                // count's width needs no second one.
+                                if !self.prints_cast_to(narrow, bits) {
+                                    self.cast(line, arg, &type_name(bits));
+                                }
+                                self.operand(line, narrow, UNARY);
+                            } else {
+                                self.operand(line, arg, TERNARY + 1);
+                            }
                         }
                         first = false;
                     }

@@ -13,7 +13,7 @@ use crate::ir::{
     Aarch64SystemOp, BinaryOp, ControlTarget, Effect, EffectiveAddress, FlagRule, Location,
     PackedBinaryOp, PackedPackOp, RegisterName, RegisterSlice, SelectCondition, Value,
     X86BitCountOp, X86BitUpdate, X86Flag, X86FloatOp, X86Implicit, X86Repeat, X86StringOp,
-    X86SystemOp, register_root_bits,
+    X86SystemOp, register_root_bits, x86_packed_convert, x86_packed_convert_pair,
 };
 
 use super::memory::{Access, Memory, MemoryError};
@@ -495,6 +495,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::PackedFloat { bits, .. }
             | Value::PackedFloatFused { bits, .. }
             | Value::Select { bits, .. } => *bits,
+            Value::PackedFloatConvert { .. } => 128,
             Value::MultiplyHigh { .. } => 64,
             Value::X86FloatConvert { to_bits, .. } => *to_bits,
             Value::X87Float {
@@ -777,6 +778,17 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let addend = self.value(addend)?;
                 crate::ir::packed_float_fused_eval(*op, left, right, addend, *bits, *lane_bits)
                     .ok_or_else(|| Stop::Unmodeled("packed float fused width".to_owned()))?
+            }
+            Value::PackedFloatConvert {
+                op,
+                bits,
+                low,
+                high,
+            } => {
+                let low = self.value(low)?;
+                let high = self.value(high)?;
+                x86_packed_convert_pair(*op, *bits, low, high)
+                    .ok_or_else(|| Stop::Unmodeled("packed float convert shape".to_owned()))?
             }
             Value::Select {
                 condition,
@@ -2467,75 +2479,6 @@ impl Float {
 /// to nearest even, exceptions masked. Lanes are numbered from the least
 /// significant bit; `bits` is the floating-point lane width. Any other
 /// operation gives zero.
-pub(crate) fn x86_packed_convert(op: X86FloatOp, bits: u16, source: u128) -> u128 {
-    let dword = |lane: u32| (source >> (32 * lane)) as u32;
-    let qword = |lane: u32| (source >> (64 * lane)) as u64;
-    // A single-precision lane as a double: exact, and a NaN keeps its sign
-    // and the high payload bits and becomes quiet.
-    let widen = |lane: u32| -> u64 {
-        let single = dword(lane);
-        if f32::from_bits(single).is_nan() {
-            (u64::from(single >> 31) << 63)
-                | (0x7ff << 52)
-                | (1 << 51)
-                | (u64::from(single & 0x007f_ffff) << 29)
-        } else {
-            f64::from(f32::from_bits(single)).to_bits()
-        }
-    };
-    let narrow = |lane: u32| -> u32 {
-        let double = qword(lane);
-        if f64::from_bits(double).is_nan() {
-            (((double >> 63) as u32) << 31)
-                | (0xff << 23)
-                | (1 << 22)
-                | ((double >> 29) as u32 & 0x007f_ffff)
-        } else {
-            // Rounds to nearest even; overflows to infinity.
-            (f64::from_bits(double) as f32).to_bits()
-        }
-    };
-    // A signed doubleword, or the integer indefinite value when the
-    // rounded value does not fit or the lane is a NaN.
-    let to_signed = |value: f64| -> u32 {
-        let rounded = if op == X86FloatOp::PackedToSigned {
-            value.round_ties_even()
-        } else {
-            value.trunc()
-        };
-        if rounded.is_nan() || rounded >= 2_147_483_648.0 || rounded < -2_147_483_648.0 {
-            0x8000_0000
-        } else {
-            rounded as i32 as u32
-        }
-    };
-    let lanes32 = |lane: &dyn Fn(u32) -> u32, count: u32| -> u128 {
-        (0..count).fold(0, |result, index| {
-            result | (u128::from(lane(index)) << (32 * index))
-        })
-    };
-    let lanes64 =
-        |lane: &dyn Fn(u32) -> u64| -> u128 { u128::from(lane(0)) | (u128::from(lane(1)) << 64) };
-    match (op, bits) {
-        (X86FloatOp::PackedFromSigned, 64) => {
-            lanes64(&|index| f64::from(dword(index) as i32).to_bits())
-        }
-        (X86FloatOp::PackedFromSigned, 32) => {
-            lanes32(&|index| (dword(index) as i32 as f32).to_bits(), 4)
-        }
-        (X86FloatOp::PackedWiden, 64) => lanes64(&widen),
-        (X86FloatOp::PackedNarrow, 32) => lanes32(&narrow, 2),
-        (X86FloatOp::PackedToSigned | X86FloatOp::PackedToSignedTruncate, 32) => lanes32(
-            &|index| to_signed(f64::from(f32::from_bits(dword(index)))),
-            4,
-        ),
-        (X86FloatOp::PackedToSigned | X86FloatOp::PackedToSignedTruncate, 64) => {
-            lanes32(&|index| to_signed(f64::from_bits(qword(index))), 2)
-        }
-        _ => 0,
-    }
-}
-
 fn fused(bits: u16, addend: f64, left: f64, right: f64) -> f64 {
     if bits == 32 {
         f64::from((left as f32).mul_add(right as f32, addend as f32))
@@ -2903,6 +2846,7 @@ fn value_name(value: &Value) -> &'static str {
         Value::PackedPack { .. } => "packed_pack",
         Value::PackedFloat { .. } => "packed_float",
         Value::PackedFloatFused { .. } => "packed_float_fused",
+        Value::PackedFloatConvert { .. } => "packed_float_convert",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
         Value::Select { .. } => "select",

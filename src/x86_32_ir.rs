@@ -309,10 +309,13 @@ fn lift(
             instruction,
             "instruction or operand form is not modeled for 32-bit x86",
         ),
-        None if macho && schema_version >= I386_ABI_IR_SCHEMA_VERSION => x86_core::bounded_opaque(
-            instruction,
-            "instruction or operand form is not modeled for 32-bit x86",
-        ),
+        None if macho && schema_version >= I386_ABI_IR_SCHEMA_VERSION => {
+            x86_core::bounded_opaque_for_schema(
+                instruction,
+                "instruction or operand form is not modeled for 32-bit x86",
+                schema_version,
+            )
+        }
         None => {
             let reason = "instruction or operand form is not modeled for 32-bit x86";
             if outputs_025 {

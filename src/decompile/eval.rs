@@ -1077,6 +1077,7 @@ impl Machine {
             | Value::PackedFloat { bits, .. }
             | Value::PackedFloatFused { bits, .. }
             | Value::Select { bits, .. } => *bits,
+            Value::PackedFloatConvert { .. } => 128,
             Value::MultiplyHigh { .. } => 64,
             Value::MipsDivide { .. } => 32,
             Value::Aarch64Aes { .. } => 128,
@@ -1361,6 +1362,22 @@ impl Machine {
                             *op, left, right, addend, *bits, *lane_bits,
                         )
                         .ok_or_else(|| Unmodeled("packed float fused width".to_owned()))?,
+                    ),
+                    _ => None,
+                }
+            }
+            Value::PackedFloatConvert {
+                op,
+                bits,
+                low,
+                high,
+            } => {
+                let low = self.value_at(low, depth + 1)?;
+                let high = self.value_at(high, depth + 1)?;
+                match (low, high) {
+                    (Some(low), Some(high)) => Some(
+                        crate::ir::x86_packed_convert_pair(*op, *bits, low, high)
+                            .ok_or_else(|| Unmodeled("packed float convert shape".to_owned()))?,
                     ),
                     _ => None,
                 }
@@ -3003,6 +3020,18 @@ fn value_op(
                 (Some(left), Some(right), Some(addend)) => Some(
                     crate::ir::packed_float_fused_eval(*op, left, right, addend, bits, *lane_bits)
                         .ok_or_else(|| Unmodeled("packed float fused width".to_owned()))?,
+                ),
+                _ => None,
+            }
+        }
+        ValueOp::PackedFloatConvert { op, bits: width } => {
+            let [(low, _), (high, _)] = operands else {
+                return unmodeled("packed float convert arity");
+            };
+            match (*low, *high) {
+                (Some(low), Some(high)) => Some(
+                    crate::ir::x86_packed_convert_pair(*op, *width, low, high)
+                        .ok_or_else(|| Unmodeled("packed float convert shape".to_owned()))?,
                 ),
                 _ => None,
             }

@@ -2315,6 +2315,37 @@ impl<S: Sink> Lower<'_, S> {
                     *bits,
                 )
             }
+            Value::PackedFloatConvert {
+                op,
+                bits,
+                low,
+                high,
+            } => {
+                let valid = matches!(
+                    (*op, *bits),
+                    (crate::ir::X86FloatOp::PackedNarrow, 32)
+                        | (
+                            crate::ir::X86FloatOp::PackedToSigned
+                                | crate::ir::X86FloatOp::PackedToSignedTruncate,
+                            64
+                        )
+                );
+                if !valid {
+                    return Err(Stop::Malformed);
+                }
+                let low = self.value(low, depth)?;
+                let low = self.fit(low, 128)?;
+                let high = self.value(high, depth)?;
+                let high = self.fit(high, 128)?;
+                self.value_op(
+                    ValueOp::PackedFloatConvert {
+                        op: *op,
+                        bits: *bits,
+                    },
+                    &[low, high],
+                    128,
+                )
+            }
         }
     }
 
@@ -3663,6 +3694,26 @@ fn value_reads<'a>(
                 }
                 pending.extend([left.as_ref(), right.as_ref(), addend.as_ref()]);
             }
+            Value::PackedFloatConvert {
+                op,
+                bits,
+                low,
+                high,
+            } => {
+                let valid = matches!(
+                    (*op, *bits),
+                    (crate::ir::X86FloatOp::PackedNarrow, 32)
+                        | (
+                            crate::ir::X86FloatOp::PackedToSigned
+                                | crate::ir::X86FloatOp::PackedToSignedTruncate,
+                            64
+                        )
+                );
+                if !valid {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend([low.as_ref(), high.as_ref()]);
+            }
             Value::Select {
                 condition,
                 when_true,
@@ -3746,8 +3797,11 @@ pub(crate) fn x86_float_valid(
         slice.low_bit == 0
             && Some(u16::from(slice.bits)) == integer_bits
             && !slice.root.starts_with("xmm")
+            && !slice.root.starts_with("ymm")
     } else {
-        slice.low_bit == 0 && slice.bits == 128 && slice.root.starts_with("xmm")
+        slice.low_bit == 0
+            && slice.bits == 128
+            && (slice.root.starts_with("xmm") || slice.root.starts_with("ymm"))
     };
     widths && integer && register
 }
@@ -3870,13 +3924,21 @@ fn effect_access_for(
                 reads.insert(root.clone());
             }
             reads.insert(register("mxcsr"));
-            reads.insert(register("mxcsr_status"));
+            // A 256-bit conversion has one X86Float effect per 128-bit root:
+            // the low-root effect records the MXCSR status write, and the
+            // high-root effect must not repeat it for the same instruction.
+            let high_root = slice.root.starts_with("ymm");
+            if !high_root {
+                reads.insert(register("mxcsr_status"));
+            }
             writes.push(if op.is_comparison() {
                 Variable::Flags
             } else {
                 root
             });
-            writes.push(register("mxcsr_status"));
+            if !high_root {
+                writes.push(register("mxcsr_status"));
+            }
         }
         Effect::X86WideMultiply {
             multiplier,

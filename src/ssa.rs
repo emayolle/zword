@@ -1133,9 +1133,14 @@ fn effect_access(
                 access.reads.insert(root.clone());
             }
             access.reads.insert(register("mxcsr"));
-            access.reads.insert(register("mxcsr_status"));
+            let high_root = slice.root.starts_with("ymm");
             let status = register("mxcsr_status");
-            access.writes = if op.is_comparison() {
+            if !high_root {
+                access.reads.insert(status.clone());
+            }
+            access.writes = if high_root {
+                Writes::One(root)
+            } else if op.is_comparison() {
                 Writes::Many(Box::new([Variable::Flags, status]))
             } else {
                 Writes::Many(Box::new([root, status]))
@@ -1985,6 +1990,26 @@ fn value_reads_each<'a>(
                     return Err(SsaIssue::SourceSchema);
                 }
                 pending.extend([left.as_ref(), right.as_ref(), addend.as_ref()]);
+            }
+            Value::PackedFloatConvert {
+                op,
+                bits,
+                low,
+                high,
+            } => {
+                let valid = matches!(
+                    (*op, *bits),
+                    (crate::ir::X86FloatOp::PackedNarrow, 32)
+                        | (
+                            crate::ir::X86FloatOp::PackedToSigned
+                                | crate::ir::X86FloatOp::PackedToSignedTruncate,
+                            64
+                        )
+                );
+                if !valid {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend([low.as_ref(), high.as_ref()]);
             }
             Value::Select {
                 condition,

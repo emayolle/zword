@@ -403,7 +403,10 @@ fn instruction(name: &str, operands: &str, at: usize, bits: u32) -> Option<bool>
             let number = name.strip_prefix(*letters);
             number.is_some_and(|number| number.parse::<u8>().is_ok())
         };
-        ["xmm", "v", "x", "w"].iter().any(numbered).then_some(name)
+        ["xmm", "ymm", "v", "x", "w"]
+            .iter()
+            .any(numbered)
+            .then_some(name)
     };
     let list = split(operands)?;
     let own = list.iter().find(|operand| operand.contains(&at))?;

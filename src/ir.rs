@@ -1264,6 +1264,7 @@ fn named_root_bits(root: &str) -> u8 {
         return 16;
     }
     if root.starts_with("xmm")
+        || root.starts_with("ymm")
         || root.starts_with("r5900_r")
         || root == X86_MEMORY_OPERAND
         || aarch64_vector_index(root).is_some()
@@ -1561,6 +1562,16 @@ pub enum Value {
         addend: Box<Value>,
         bits: u16,
         lane_bits: u16,
+    },
+    /// Convert the low and high 128-bit halves of a packed source with one
+    /// x86 packed conversion and combine the two 64-bit results into one
+    /// 128-bit value (VEX.256 VCVTPD2PS, VCVTPD2DQ and VCVTTPD2DQ, whose
+    /// XMM destination holds four 32-bit lanes).
+    PackedFloatConvert {
+        op: X86FloatOp,
+        bits: u16,
+        low: Box<Value>,
+        high: Box<Value>,
     },
     /// One fixed-width A64 Advanced SIMD AES operation. The operands are
     /// original full V-register slices, read before the destination is written.
@@ -1915,6 +1926,100 @@ pub(crate) fn packed_float_fused_eval(
         out |= result << (index * lane_bits);
     }
     Some(out & u128::MAX)
+}
+
+/// Evaluate an x86 packed conversion of one 128-bit source.
+pub(crate) fn x86_packed_convert(op: X86FloatOp, bits: u16, source: u128) -> u128 {
+    let dword = |lane: u32| (source >> (32 * lane)) as u32;
+    let qword = |lane: u32| (source >> (64 * lane)) as u64;
+    // A single-precision lane as a double: exact, and a NaN keeps its sign
+    // and the high payload bits and becomes quiet.
+    let widen = |lane: u32| -> u64 {
+        let single = dword(lane);
+        if f32::from_bits(single).is_nan() {
+            (u64::from(single >> 31) << 63)
+                | (0x7ff << 52)
+                | (1 << 51)
+                | (u64::from(single & 0x007f_ffff) << 29)
+        } else {
+            f64::from(f32::from_bits(single)).to_bits()
+        }
+    };
+    let narrow = |lane: u32| -> u32 {
+        let double = qword(lane);
+        if f64::from_bits(double).is_nan() {
+            (((double >> 63) as u32) << 31)
+                | (0xff << 23)
+                | (1 << 22)
+                | ((double >> 29) as u32 & 0x007f_ffff)
+        } else {
+            // Rounds to nearest even; overflows to infinity.
+            (f64::from_bits(double) as f32).to_bits()
+        }
+    };
+    // A signed doubleword, or the integer indefinite value when the
+    // rounded value does not fit or the lane is a NaN.
+    let to_signed = |value: f64| -> u32 {
+        let rounded = if op == X86FloatOp::PackedToSigned {
+            value.round_ties_even()
+        } else {
+            value.trunc()
+        };
+        if rounded.is_nan() || rounded >= 2_147_483_648.0 || rounded < -2_147_483_648.0 {
+            0x8000_0000
+        } else {
+            rounded as i32 as u32
+        }
+    };
+    let lanes32 = |lane: &dyn Fn(u32) -> u32, count: u32| -> u128 {
+        (0..count).fold(0, |result, index| {
+            result | (u128::from(lane(index)) << (32 * index))
+        })
+    };
+    let lanes64 =
+        |lane: &dyn Fn(u32) -> u64| -> u128 { u128::from(lane(0)) | (u128::from(lane(1)) << 64) };
+    match (op, bits) {
+        (X86FloatOp::PackedFromSigned, 64) => {
+            lanes64(&|index| f64::from(dword(index) as i32).to_bits())
+        }
+        (X86FloatOp::PackedFromSigned, 32) => {
+            lanes32(&|index| (dword(index) as i32 as f32).to_bits(), 4)
+        }
+        (X86FloatOp::PackedWiden, 64) => lanes64(&widen),
+        (X86FloatOp::PackedNarrow, 32) => lanes32(&narrow, 2),
+        (X86FloatOp::PackedToSigned | X86FloatOp::PackedToSignedTruncate, 32) => lanes32(
+            &|index| to_signed(f64::from(f32::from_bits(dword(index)))),
+            4,
+        ),
+        (X86FloatOp::PackedToSigned | X86FloatOp::PackedToSignedTruncate, 64) => {
+            lanes32(&|index| to_signed(f64::from_bits(qword(index))), 2)
+        }
+        _ => 0,
+    }
+}
+
+/// Evaluate a `Value::PackedFloatConvert`: each source half converts to two
+/// 32-bit lanes in its low 64 bits, and the high result is placed above.
+pub(crate) fn x86_packed_convert_pair(
+    op: X86FloatOp,
+    bits: u16,
+    low: u128,
+    high: u128,
+) -> Option<u128> {
+    let allowed = matches!(
+        (op, bits),
+        (X86FloatOp::PackedNarrow, 32)
+            | (
+                X86FloatOp::PackedToSigned | X86FloatOp::PackedToSignedTruncate,
+                64
+            )
+    );
+    if !allowed {
+        return None;
+    }
+    let low = x86_packed_convert(op, bits, low) & 0xffff_ffff_ffff_ffff;
+    let high = x86_packed_convert(op, bits, high) & 0xffff_ffff_ffff_ffff;
+    Some(low | (high << 64))
 }
 
 /// Saturating narrowing operations of `Value::PackedPack`.
@@ -7710,7 +7815,13 @@ mod tests {
             assert_eq!(super::named_root_bits(&name), 64, "{name}");
             assert_eq!(super::register_root_bits(&name), 64, "{name}");
         }
-        for (name, bits) in [("xmm1", 128), ("xt_a1", 32), ("eax", 32), ("v3", 128)] {
+        for (name, bits) in [
+            ("xmm1", 128),
+            ("ymm1", 128),
+            ("xt_a1", 32),
+            ("eax", 32),
+            ("v3", 128),
+        ] {
             assert_eq!(super::register_root_bits(name), bits, "{name}");
         }
     }

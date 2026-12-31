@@ -514,6 +514,10 @@ fn value_reads(value: &Value, stored: bool, on: &mut OnRead<'_>) {
             value_reads(right, false, on);
             value_reads(addend, false, on);
         }
+        Value::PackedFloatConvert { low, high, .. } => {
+            value_reads(low, false, on);
+            value_reads(high, false, on);
+        }
         Value::Arm32Select8 { left, right, ge } => {
             value_reads(left, false, on);
             value_reads(right, false, on);

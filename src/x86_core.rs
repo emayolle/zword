@@ -31,7 +31,11 @@ pub(super) fn lift(instruction: &Instruction, schema_version: u32) -> (LiftStatu
     if let Some((op, element_bits)) = string_operation(instruction.code()) {
         return match lift_string(instruction, op, element_bits, false) {
             Some(effect) => (LiftStatus::Exact, vec![effect]),
-            None => bounded_opaque(instruction, "string instruction form is not modeled"),
+            None => bounded_opaque_for_schema(
+                instruction,
+                "string instruction form is not modeled",
+                schema_version,
+            ),
         };
     }
     if instruction.has_lock_prefix() {
@@ -69,7 +73,11 @@ fn lift_locked(instruction: &Instruction, schema_version: u32) -> (LiftStatus, V
             | Xchg
     ) && instruction.op0_kind() == OpKind::Memory;
     if !lockable {
-        return bounded_opaque(instruction, "atomic instruction form is not modeled");
+        return bounded_opaque_for_schema(
+            instruction,
+            "atomic instruction form is not modeled",
+            schema_version,
+        );
     }
     let (status, mut effects) = lift_plain(instruction, schema_version);
     if status == LiftStatus::Exact {
@@ -133,7 +141,7 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
                 [Effect::Opaque { reason }] => reason.as_str(),
                 _ => "instruction semantics are not implemented",
             };
-            bounded_opaque(instruction, reason)
+            bounded_opaque_for_schema(instruction, reason, schema_version)
         }
         lifted => lifted,
     }
@@ -938,8 +946,31 @@ fn may_write(access: OpAccess) -> bool {
 }
 
 /// An opaque effect for a fallthrough instruction, limited to what the
-/// decoder reports the instruction can write.
+/// decoder reports the instruction can write. This keeps the legacy
+/// `xmmN`-only view for schemas before the native coverage schema.
 pub(super) fn bounded_opaque(instruction: &Instruction, reason: &str) -> (LiftStatus, Vec<Effect>) {
+    bounded_opaque_with_roots(instruction, reason, false)
+}
+
+/// `bounded_opaque`, also naming the `ymmN` high roots from the native
+/// coverage schema onward.
+pub(super) fn bounded_opaque_for_schema(
+    instruction: &Instruction,
+    reason: &str,
+    schema_version: u32,
+) -> (LiftStatus, Vec<Effect>) {
+    bounded_opaque_with_roots(
+        instruction,
+        reason,
+        schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION,
+    )
+}
+
+fn bounded_opaque_with_roots(
+    instruction: &Instruction,
+    reason: &str,
+    high_roots: bool,
+) -> (LiftStatus, Vec<Effect>) {
     if instruction.flow_control() != FlowControl::Next || unbounded(instruction.mnemonic()) {
         return unsupported(reason);
     }
@@ -955,10 +986,16 @@ pub(super) fn bounded_opaque(instruction: &Instruction, reason: &str) -> (LiftSt
         if let Some(slice) = register_slice_for(instruction, register) {
             registers.insert(String::from(slice.root));
         } else if register.is_vector_register() {
-            // XMM0-XMM31 are tracked; their roots cover the low 128 bits,
-            // which VZEROUPPER preserves.
-            if register.number() < 32 && instruction.mnemonic() != Mnemonic::Vzeroupper {
-                registers.insert(format!("xmm{}", register.number()));
+            // XMM0-XMM31 are tracked as two 128-bit roots: `xmmN` for the
+            // low half and `ymmN` for the high half. VZEROUPPER preserves
+            // the low half.
+            if register.number() < 32 {
+                if instruction.mnemonic() != Mnemonic::Vzeroupper {
+                    registers.insert(format!("xmm{}", register.number()));
+                }
+                if high_roots {
+                    registers.insert(format!("ymm{}", register.number()));
+                }
             }
         } else if register == Register::FS {
             segment_bases.insert("fs".to_owned());
@@ -972,6 +1009,17 @@ pub(super) fn bounded_opaque(instruction: &Instruction, reason: &str) -> (LiftSt
         }
         Mnemonic::Wrgsbase | Mnemonic::Swapgs => {
             segment_bases.insert("gs".to_owned());
+        }
+        Mnemonic::Vzeroupper if high_roots => {
+            for index in 0..16 {
+                registers.insert(format!("ymm{index}"));
+            }
+        }
+        Mnemonic::Vzeroall if high_roots => {
+            for index in 0..16 {
+                registers.insert(format!("xmm{index}"));
+                registers.insert(format!("ymm{index}"));
+            }
         }
         _ => {}
     }
@@ -1067,7 +1115,11 @@ mod tests {
     }
 
     fn bounded(bytes: &[u8]) -> (Vec<String>, Vec<String>, bool, bool) {
-        let ir = lift(bytes);
+        bounded_at(bytes, X86_CORE_IR_SCHEMA_VERSION)
+    }
+
+    fn bounded_at(bytes: &[u8], schema_version: u32) -> (Vec<String>, Vec<String>, bool, bool) {
+        let ir = lift_at(bytes, schema_version);
         assert_eq!(ir.status, LiftStatus::Opaque, "{bytes:02x?}");
         match ir.effects.as_slice() {
             [
@@ -2080,10 +2132,23 @@ mod tests {
     fn unmodeled_instructions_list_only_what_the_decoder_says_they_write() {
         // fld1 touches only x87 state.
         assert_eq!(bounded(&[0xd9, 0xe8]), (vec![], vec![], false, false));
-        // aesenc xmm1, xmm2
+        // aesenc xmm1, xmm2: the legacy schema names only the low root.
         assert_eq!(
             bounded(&[0x66, 0x0f, 0x38, 0xdc, 0xca]),
             (vec!["xmm1".to_owned()], vec![], false, false)
+        );
+        // From the native coverage schema both roots are named.
+        assert_eq!(
+            bounded_at(
+                &[0x66, 0x0f, 0x38, 0xdc, 0xca],
+                super::super::NATIVE_COVERAGE_IR_SCHEMA_VERSION,
+            ),
+            (
+                vec!["xmm1".to_owned(), "ymm1".to_owned()],
+                vec![],
+                false,
+                false
+            )
         );
         // fistp dword [rsp+8]
         assert_eq!(
@@ -2172,10 +2237,45 @@ mod tests {
         let abort = lift(&[0xc6, 0xf8, 0x01]);
         assert_eq!(abort.status, LiftStatus::Opaque);
         assert!(matches!(abort.effects.as_slice(), [Effect::Opaque { .. }]));
-        // VZEROUPPER leaves the tracked low 128 bits alone; VZEROALL does not.
+        // Legacy schema: VZEROUPPER leaves the tracked low 128 bits alone
+        // and VZEROALL clears them.
         assert_eq!(bounded(&[0xc5, 0xf8, 0x77]), (vec![], vec![], false, false));
         let (registers, _, _, _) = bounded(&[0xc5, 0xfc, 0x77]);
         assert_eq!(registers.len(), 16);
         assert!(registers.iter().all(|root| root.starts_with("xmm")));
+        // From the native coverage schema, VZEROUPPER clears the high halves
+        // and VZEROALL clears both halves. The direct schema check bypasses
+        // the exact AVX lift, which handles both instructions first.
+        let schema = super::super::NATIVE_COVERAGE_IR_SCHEMA_VERSION;
+        let bounded_direct = |bytes: &[u8]| {
+            let mut decoder = iced_x86::Decoder::new(64, bytes, iced_x86::DecoderOptions::NONE);
+            let instruction = decoder.decode();
+            let (status, effects) =
+                super::bounded_opaque_for_schema(&instruction, "unmodeled", schema);
+            assert_eq!(status, LiftStatus::Opaque);
+            match effects.as_slice() {
+                [Effect::BoundedOpaque { registers, .. }] => registers.clone(),
+                other => panic!("{bytes:02x?}: {other:?}"),
+            }
+        };
+        let registers = bounded_direct(&[0xc5, 0xf8, 0x77]);
+        assert_eq!(registers.len(), 16);
+        assert!(registers.iter().all(|root| root.starts_with("ymm")));
+        let registers = bounded_direct(&[0xc5, 0xfc, 0x77]);
+        assert_eq!(registers.len(), 32);
+        assert_eq!(
+            registers
+                .iter()
+                .filter(|root| root.starts_with("xmm"))
+                .count(),
+            16
+        );
+        assert_eq!(
+            registers
+                .iter()
+                .filter(|root| root.starts_with("ymm"))
+                .count(),
+            16
+        );
     }
 }

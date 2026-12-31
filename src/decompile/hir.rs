@@ -568,6 +568,9 @@ pub enum ValueOp {
         op: PackedFloatFusedOp,
         lane_bits: u16,
     },
+    /// `Value::PackedFloatConvert`: arguments are the low and high source
+    /// halves; the result combines the two 64-bit conversions.
+    PackedFloatConvert { op: X86FloatOp, bits: u16 },
     /// Exactly 128 bits. Arguments are the old state and any round key.
     Aarch64Aes { op: Aarch64AesOp },
     /// `Value::Aarch64Intrinsic`: arguments are the operands in order.
