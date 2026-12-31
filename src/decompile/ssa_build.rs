@@ -2289,6 +2289,32 @@ impl<S: Sink> Lower<'_, S> {
                     *bits,
                 )
             }
+            Value::PackedFloatFused {
+                op,
+                left,
+                right,
+                addend,
+                bits,
+                lane_bits,
+            } => {
+                if !op.supports_widths(*bits, *lane_bits) {
+                    return Err(Stop::Malformed);
+                }
+                let left = self.value(left, depth)?;
+                let left = self.fit(left, *bits)?;
+                let right = self.value(right, depth)?;
+                let right = self.fit(right, *bits)?;
+                let addend = self.value(addend, depth)?;
+                let addend = self.fit(addend, *bits)?;
+                self.value_op(
+                    ValueOp::PackedFloatFused {
+                        op: *op,
+                        lane_bits: *lane_bits,
+                    },
+                    &[left, right, addend],
+                    *bits,
+                )
+            }
         }
     }
 
@@ -3623,6 +3649,19 @@ fn value_reads<'a>(
                     return Err(Stop::Malformed);
                 }
                 pending.extend([left.as_ref(), right.as_ref()]);
+            }
+            Value::PackedFloatFused {
+                op,
+                left,
+                right,
+                addend,
+                bits,
+                lane_bits,
+            } => {
+                if !op.supports_widths(*bits, *lane_bits) {
+                    return Err(Stop::Malformed);
+                }
+                pending.extend([left.as_ref(), right.as_ref(), addend.as_ref()]);
             }
             Value::Select {
                 condition,

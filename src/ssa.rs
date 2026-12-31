@@ -1973,6 +1973,19 @@ fn value_reads_each<'a>(
                 }
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
+            Value::PackedFloatFused {
+                op,
+                left,
+                right,
+                addend,
+                bits,
+                lane_bits,
+            } => {
+                if !op.supports_widths(*bits, *lane_bits) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                pending.extend([left.as_ref(), right.as_ref(), addend.as_ref()]);
+            }
             Value::Select {
                 condition,
                 when_true,

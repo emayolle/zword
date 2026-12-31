@@ -493,6 +493,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::PackedBinary { bits, .. }
             | Value::PackedPack { bits, .. }
             | Value::PackedFloat { bits, .. }
+            | Value::PackedFloatFused { bits, .. }
             | Value::Select { bits, .. } => *bits,
             Value::MultiplyHigh { .. } => 64,
             Value::X86FloatConvert { to_bits, .. } => *to_bits,
@@ -762,6 +763,20 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let right = self.value(right)?;
                 crate::ir::packed_float_eval(*op, left, right, *bits, *lane_bits)
                     .ok_or_else(|| Stop::Unmodeled("packed float width".to_owned()))?
+            }
+            Value::PackedFloatFused {
+                op,
+                left,
+                right,
+                addend,
+                bits,
+                lane_bits,
+            } => {
+                let left = self.value(left)?;
+                let right = self.value(right)?;
+                let addend = self.value(addend)?;
+                crate::ir::packed_float_fused_eval(*op, left, right, addend, *bits, *lane_bits)
+                    .ok_or_else(|| Stop::Unmodeled("packed float fused width".to_owned()))?
             }
             Value::Select {
                 condition,
@@ -2887,6 +2902,7 @@ fn value_name(value: &Value) -> &'static str {
         Value::PackedBinary { .. } => "packed_binary",
         Value::PackedPack { .. } => "packed_pack",
         Value::PackedFloat { .. } => "packed_float",
+        Value::PackedFloatFused { .. } => "packed_float_fused",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
         Value::Select { .. } => "select",

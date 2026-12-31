@@ -1075,6 +1075,7 @@ impl Machine {
             | Value::PackedBinary { bits, .. }
             | Value::PackedPack { bits, .. }
             | Value::PackedFloat { bits, .. }
+            | Value::PackedFloatFused { bits, .. }
             | Value::Select { bits, .. } => *bits,
             Value::MultiplyHigh { .. } => 64,
             Value::MipsDivide { .. } => 32,
@@ -1329,6 +1330,37 @@ impl Machine {
                     (Some(left), Some(right)) => Some(
                         crate::ir::packed_float_eval(*op, left, right, *bits, *lane_bits)
                             .ok_or_else(|| Unmodeled("packed float width".to_owned()))?,
+                    ),
+                    _ => None,
+                }
+            }
+            Value::PackedFloatFused {
+                op,
+                left,
+                right,
+                addend,
+                bits,
+                lane_bits,
+            } => {
+                let operands = [
+                    (self.value_at(left, depth + 1)?, Self::value_bits(left)?),
+                    (self.value_at(right, depth + 1)?, Self::value_bits(right)?),
+                    (self.value_at(addend, depth + 1)?, Self::value_bits(addend)?),
+                ];
+                let [
+                    (left, left_width),
+                    (right, right_width),
+                    (addend, addend_width),
+                ] = operands;
+                if left_width != *bits || right_width != *bits || addend_width != *bits {
+                    return unmodeled("packed float fused width");
+                }
+                match (left, right, addend) {
+                    (Some(left), Some(right), Some(addend)) => Some(
+                        crate::ir::packed_float_fused_eval(
+                            *op, left, right, addend, *bits, *lane_bits,
+                        )
+                        .ok_or_else(|| Unmodeled("packed float fused width".to_owned()))?,
                     ),
                     _ => None,
                 }
@@ -2951,6 +2983,26 @@ fn value_op(
                 (Some(left), Some(right)) => Some(
                     crate::ir::packed_float_eval(*op, left, right, bits, *lane_bits)
                         .ok_or_else(|| Unmodeled("packed float width".to_owned()))?,
+                ),
+                _ => None,
+            }
+        }
+        ValueOp::PackedFloatFused { op, lane_bits } => {
+            let [
+                (left, left_width),
+                (right, right_width),
+                (addend, addend_width),
+            ] = operands
+            else {
+                return unmodeled("packed float fused arity");
+            };
+            if *left_width != bits || *right_width != bits || *addend_width != bits {
+                return unmodeled("packed float fused width");
+            }
+            match (*left, *right, *addend) {
+                (Some(left), Some(right), Some(addend)) => Some(
+                    crate::ir::packed_float_fused_eval(*op, left, right, addend, bits, *lane_bits)
+                        .ok_or_else(|| Unmodeled("packed float fused width".to_owned()))?,
                 ),
                 _ => None,
             }

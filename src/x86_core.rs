@@ -117,6 +117,13 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     {
         return exact(effects);
     }
+    // VEX/EVEX-encoded AVX operations on the low 128 bits, from the native
+    // coverage schema (IR schema 33) onward.
+    if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
+        && let Some((status, effects)) = super::x86_avx::lift(instruction)
+    {
+        return (status, effects);
+    }
     if let Some(effects) = lift_core(instruction) {
         return exact(effects);
     }
@@ -948,9 +955,9 @@ pub(super) fn bounded_opaque(instruction: &Instruction, reason: &str) -> (LiftSt
         if let Some(slice) = register_slice_for(instruction, register) {
             registers.insert(String::from(slice.root));
         } else if register.is_vector_register() {
-            // Only XMM0-XMM15 are tracked; their roots cover the low 128
-            // bits, which VZEROUPPER preserves.
-            if register.number() < 16 && instruction.mnemonic() != Mnemonic::Vzeroupper {
+            // XMM0-XMM31 are tracked; their roots cover the low 128 bits,
+            // which VZEROUPPER preserves.
+            if register.number() < 32 && instruction.mnemonic() != Mnemonic::Vzeroupper {
                 registers.insert(format!("xmm{}", register.number()));
             }
         } else if register == Register::FS {

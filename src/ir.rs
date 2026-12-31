@@ -43,6 +43,8 @@ pub(crate) use mz_ir::{
 mod x86_16_ir;
 #[path = "x86_32_ir.rs"]
 mod x86_32_ir;
+#[path = "x86_avx.rs"]
+mod x86_avx;
 #[path = "x86_byte_order.rs"]
 mod x86_byte_order;
 #[path = "x86_core.rs"]
@@ -1550,6 +1552,16 @@ pub enum Value {
         bits: u16,
         lane_bits: u16,
     },
+    /// Apply a fused multiply-add independently to each 32- or 64-bit lane of
+    /// three packed values, rounding each lane once.
+    PackedFloatFused {
+        op: PackedFloatFusedOp,
+        left: Box<Value>,
+        right: Box<Value>,
+        addend: Box<Value>,
+        bits: u16,
+        lane_bits: u16,
+    },
     /// One fixed-width A64 Advanced SIMD AES operation. The operands are
     /// original full V-register slices, read before the destination is written.
     Aarch64Aes {
@@ -1758,6 +1770,22 @@ impl PackedFloatOp {
     }
 }
 
+/// Fused multiply-add operations of `Value::PackedFloatFused`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PackedFloatFusedOp {
+    /// `left * right + addend`, rounded once per lane.
+    MultiplyAdd,
+    /// `left * right - addend`, rounded once per lane.
+    MultiplySubtract,
+}
+
+impl PackedFloatFusedOp {
+    pub(crate) const fn supports_widths(self, bits: u16, lane_bits: u16) -> bool {
+        bits == 128 && matches!(lane_bits, 32 | 64) && bits % lane_bits == 0
+    }
+}
+
 /// Evaluate a `Value::PackedFloat` operation or comparison on two packed
 /// operands, or `None` when the shape or operation is not supported.
 pub(crate) fn packed_float_eval(
@@ -1836,6 +1864,57 @@ fn packed_float_lane64(op: PackedFloatOp, a: u64, b: u64) -> u128 {
         PackedFloatOp::NotLessEqual => compare(!(x <= y)),
         PackedFloatOp::Ordered => compare(!(x.is_nan() || y.is_nan())),
     }
+}
+
+/// Evaluate a `Value::PackedFloatFused` operation on three packed operands,
+/// or `None` when the shape is not supported.
+pub(crate) fn packed_float_fused_eval(
+    op: PackedFloatFusedOp,
+    left: u128,
+    right: u128,
+    addend: u128,
+    bits: u16,
+    lane_bits: u16,
+) -> Option<u128> {
+    if !op.supports_widths(bits, lane_bits) {
+        return None;
+    }
+    let lane_mask = if lane_bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << lane_bits) - 1
+    };
+    let mut out = 0u128;
+    for index in 0..(bits / lane_bits) {
+        let a = (left >> (index * lane_bits)) & lane_mask;
+        let b = (right >> (index * lane_bits)) & lane_mask;
+        let c = (addend >> (index * lane_bits)) & lane_mask;
+        let result = if lane_bits == 32 {
+            let (x, y, z) = (
+                f32::from_bits(a as u32),
+                f32::from_bits(b as u32),
+                f32::from_bits(c as u32),
+            );
+            let value = match op {
+                PackedFloatFusedOp::MultiplyAdd => x.mul_add(y, z),
+                PackedFloatFusedOp::MultiplySubtract => x.mul_add(y, -z),
+            };
+            u128::from(value.to_bits())
+        } else {
+            let (x, y, z) = (
+                f64::from_bits(a as u64),
+                f64::from_bits(b as u64),
+                f64::from_bits(c as u64),
+            );
+            let value = match op {
+                PackedFloatFusedOp::MultiplyAdd => x.mul_add(y, z),
+                PackedFloatFusedOp::MultiplySubtract => x.mul_add(y, -z),
+            };
+            u128::from(value.to_bits())
+        } & lane_mask;
+        out |= result << (index * lane_bits);
+    }
+    Some(out & u128::MAX)
 }
 
 /// Saturating narrowing operations of `Value::PackedPack`.

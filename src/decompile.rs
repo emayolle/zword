@@ -2428,6 +2428,19 @@ impl Expression<'_> {
                 let right = self.value(right);
                 format!("packed_float_{op:?}{bits}({lane_bits}, {left}, {right})")
             }
+            Value::PackedFloatFused {
+                op,
+                left,
+                right,
+                addend,
+                bits,
+                lane_bits,
+            } => {
+                let left = self.value(left);
+                let right = self.value(right);
+                let addend = self.value(addend);
+                format!("packed_float_fused_{op:?}{bits}({lane_bits}, {left}, {right}, {addend})")
+            }
             Value::Select {
                 condition,
                 when_true,

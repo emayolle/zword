@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::analysis::BoundaryConfidence;
 use crate::ir::{
     Aarch64AesOp, Aarch64IntrinsicOp, BinaryOp, CallConvention, Effect, FlagRule, LiftStatus,
-    PackedBinaryOp, PackedFloatOp, PackedPackOp, X86FloatOp,
+    PackedBinaryOp, PackedFloatFusedOp, PackedFloatOp, PackedPackOp, X86FloatOp,
 };
 use crate::pe_import_calls::PeImportTransfer;
 use crate::ssa::Variable;
@@ -562,6 +562,12 @@ pub enum ValueOp {
     PackedPack { op: PackedPackOp, lane_bits: u16 },
     /// `Value::PackedFloat`: arguments are left and right packed operands.
     PackedFloat { op: PackedFloatOp, lane_bits: u16 },
+    /// `Value::PackedFloatFused`: arguments are left, right and addend packed
+    /// operands.
+    PackedFloatFused {
+        op: PackedFloatFusedOp,
+        lane_bits: u16,
+    },
     /// Exactly 128 bits. Arguments are the old state and any round key.
     Aarch64Aes { op: Aarch64AesOp },
     /// `Value::Aarch64Intrinsic`: arguments are the operands in order.
