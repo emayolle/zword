@@ -88,6 +88,22 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
             let picks = [(&destination, imm & 1), (&source, (imm >> 1) & 1)];
             write_xmm(instruction, gather(&picks, 64))?
         }
+        Blendpd => {
+            let imm = immediate(instruction, 2)?;
+            let destination = Lanes::of(instruction, 0)?;
+            let source = Lanes::of(instruction, 1)?;
+            let picks = (0..2)
+                .map(|lane| {
+                    let operand = if (imm >> lane) & 1 == 0 {
+                        &destination
+                    } else {
+                        &source
+                    };
+                    (operand, lane)
+                })
+                .collect::<Vec<_>>();
+            write_xmm(instruction, gather(&picks, 64))?
+        }
         Movhlps | Movlhps => {
             let (destination, source) =
                 (xmm_register(instruction, 0)?, xmm_register(instruction, 1)?);
@@ -674,6 +690,20 @@ mod tests {
         assert_eq!(
             reg(&after, "xmm0"),
             assemble(&[lane(d, 1, 64), lane(s, 0, 64)], 64)
+        );
+        // blendpd xmm0,xmm2,1: lane 0 from the source, lane 1 kept.
+        let (before, after) = run(&[0x66, 0x0f, 0x3a, 0x0d, 0xc2, 0x01]);
+        let (d, s) = (reg(&before, "xmm0"), reg(&before, "xmm2"));
+        assert_eq!(
+            reg(&after, "xmm0"),
+            assemble(&[lane(s, 0, 64), lane(d, 1, 64)], 64)
+        );
+        // blendpd xmm0,xmm2,2: lane 0 kept, lane 1 from the source.
+        let (before, after) = run(&[0x66, 0x0f, 0x3a, 0x0d, 0xc2, 0x02]);
+        let (d, s) = (reg(&before, "xmm0"), reg(&before, "xmm2"));
+        assert_eq!(
+            reg(&after, "xmm0"),
+            assemble(&[lane(d, 0, 64), lane(s, 1, 64)], 64)
         );
     }
 

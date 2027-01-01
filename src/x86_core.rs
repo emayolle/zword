@@ -125,6 +125,13 @@ fn lift_plain(instruction: &Instruction, schema_version: u32) -> (LiftStatus, Ve
     {
         return exact(effects);
     }
+    // Legacy SSE packed floating-point arithmetic, comparisons and lane
+    // duplication, from the native coverage schema onward.
+    if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION
+        && let Some(effects) = super::x86_simd::lift_sse_extra(instruction)
+    {
+        return exact(effects);
+    }
     // VEX/EVEX-encoded AVX operations on the low 128 bits, from the native
     // coverage schema (IR schema 33) onward.
     if schema_version >= super::NATIVE_COVERAGE_IR_SCHEMA_VERSION

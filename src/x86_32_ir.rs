@@ -254,7 +254,7 @@ fn lift(
     }
     if macho
         && schema_version >= I386_ABI_IR_SCHEMA_VERSION
-        && let Some(effects) = super::x86_simd::lift_i386_extra(instruction)
+        && let Some(effects) = super::x86_simd::lift_sse_extra(instruction)
     {
         return (LiftStatus::Exact, effects);
     }

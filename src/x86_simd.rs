@@ -183,7 +183,7 @@ fn packed_variable_shift(instruction: &Instruction) -> Option<Effect> {
 
 /// Extra i386 SSE operations: packed floating-point arithmetic and
 /// comparisons, scalar compare masks, and lane duplication.
-pub(super) fn lift_i386_extra(instruction: &Instruction) -> Option<Vec<Effect>> {
+pub(super) fn lift_sse_extra(instruction: &Instruction) -> Option<Vec<Effect>> {
     use Code::*;
     if instruction.encoding() != EncodingKind::Legacy {
         return None;
