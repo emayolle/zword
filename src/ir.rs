@@ -1573,6 +1573,20 @@ pub enum Value {
         low: Box<Value>,
         high: Box<Value>,
     },
+    /// Permute eight 32-bit lanes selected by four 32-bit indices: values
+    /// 0..3 select `low` lanes and 4..7 select `high` lanes (VPERMD).
+    PackedPermuteDwords {
+        indices: Box<Value>,
+        low: Box<Value>,
+        high: Box<Value>,
+    },
+    /// Shuffle the 16 bytes of `value` under the byte-wise `control` mask
+    /// (VPSHUFB): bit 7 of a control byte clears its output byte and bits
+    /// 3:0 select a source byte.
+    PackedShuffleBytes {
+        value: Box<Value>,
+        control: Box<Value>,
+    },
     /// One fixed-width A64 Advanced SIMD AES operation. The operands are
     /// original full V-register slices, read before the destination is written.
     Aarch64Aes {
@@ -1760,6 +1774,12 @@ pub enum PackedFloatOp {
     NotLessEqual,
     /// Ordered (predicate 7): neither lane is a NaN.
     Ordered,
+    /// Ordered not equal (VEX predicate 0x0C): both lanes are numbers and
+    /// unequal; false when either is a NaN.
+    NotEqualOrdered,
+    /// Square root of each lane (VSQRTPS/VSQRTPD); the right operand is
+    /// ignored and passed as a copy of the source.
+    SquareRoot,
 }
 
 impl PackedFloatOp {
@@ -1789,6 +1809,8 @@ pub enum PackedFloatFusedOp {
     MultiplyAdd,
     /// `left * right - addend`, rounded once per lane.
     MultiplySubtract,
+    /// `-(left * right) + addend`, rounded once per lane.
+    NegativeMultiplyAdd,
 }
 
 impl PackedFloatFusedOp {
@@ -1852,6 +1874,8 @@ fn packed_float_lane32(op: PackedFloatOp, a: u32, b: u32) -> u128 {
         PackedFloatOp::NotLess => compare(!(x < y)),
         PackedFloatOp::NotLessEqual => compare(!(x <= y)),
         PackedFloatOp::Ordered => compare(!(x.is_nan() || y.is_nan())),
+        PackedFloatOp::NotEqualOrdered => compare(!x.is_nan() && !y.is_nan() && x != y),
+        PackedFloatOp::SquareRoot => u128::from(x.sqrt().to_bits()),
     }
 }
 
@@ -1874,6 +1898,8 @@ fn packed_float_lane64(op: PackedFloatOp, a: u64, b: u64) -> u128 {
         PackedFloatOp::NotLess => compare(!(x < y)),
         PackedFloatOp::NotLessEqual => compare(!(x <= y)),
         PackedFloatOp::Ordered => compare(!(x.is_nan() || y.is_nan())),
+        PackedFloatOp::NotEqualOrdered => compare(!x.is_nan() && !y.is_nan() && x != y),
+        PackedFloatOp::SquareRoot => u128::from(x.sqrt().to_bits()),
     }
 }
 
@@ -1909,6 +1935,7 @@ pub(crate) fn packed_float_fused_eval(
             let value = match op {
                 PackedFloatFusedOp::MultiplyAdd => x.mul_add(y, z),
                 PackedFloatFusedOp::MultiplySubtract => x.mul_add(y, -z),
+                PackedFloatFusedOp::NegativeMultiplyAdd => (-x).mul_add(y, z),
             };
             u128::from(value.to_bits())
         } else {
@@ -1920,6 +1947,7 @@ pub(crate) fn packed_float_fused_eval(
             let value = match op {
                 PackedFloatFusedOp::MultiplyAdd => x.mul_add(y, z),
                 PackedFloatFusedOp::MultiplySubtract => x.mul_add(y, -z),
+                PackedFloatFusedOp::NegativeMultiplyAdd => (-x).mul_add(y, z),
             };
             u128::from(value.to_bits())
         } & lane_mask;
@@ -2020,6 +2048,35 @@ pub(crate) fn x86_packed_convert_pair(
     let low = x86_packed_convert(op, bits, low) & 0xffff_ffff_ffff_ffff;
     let high = x86_packed_convert(op, bits, high) & 0xffff_ffff_ffff_ffff;
     Some(low | (high << 64))
+}
+
+/// Evaluate a `Value::PackedPermuteDwords`.
+pub(crate) fn packed_permute_dwords(indices: u128, low: u128, high: u128) -> u128 {
+    let mut result = 0u128;
+    for lane in 0..4u32 {
+        let index = ((indices >> (lane * 32)) as u32) & 7;
+        let value = if index < 4 {
+            (low >> (index * 32)) as u32
+        } else {
+            (high >> ((index - 4) * 32)) as u32
+        };
+        result |= u128::from(value) << (lane * 32);
+    }
+    result
+}
+
+/// Evaluate a `Value::PackedShuffleBytes`.
+pub(crate) fn packed_shuffle_bytes(value: u128, control: u128) -> u128 {
+    let mut result = 0u128;
+    for lane in 0..16u32 {
+        let control = ((control >> (lane * 8)) & 0xff) as u8;
+        if control & 0x80 == 0 {
+            let index = control & 0x0f;
+            let byte = (value >> (u32::from(index) * 8)) & 0xff;
+            result |= byte << (lane * 8);
+        }
+    }
+    result
 }
 
 /// Saturating narrowing operations of `Value::PackedPack`.
@@ -3715,6 +3772,37 @@ pub enum Effect {
         value: Value,
         /// The write clears the high half of the 64-bit register root.
         zero_extend_upper: bool,
+    },
+    /// Write two destinations from the pre-instruction state. Used by a
+    /// 256-bit operation whose two 128-bit roots both read the old value of
+    /// either root, so separate sequential writes would clobber an input.
+    WritePair {
+        first: Location,
+        first_value: Box<Value>,
+        second: Location,
+        second_value: Box<Value>,
+    },
+    /// AVX2 gather: load each element whose mask sign bit is set into the
+    /// destination and clear the mask register on completion. The root
+    /// slices list each 128-bit register root in lane order.
+    X86Gather {
+        base: Option<RegisterSlice>,
+        displacement: i64,
+        scale: u8,
+        index_bits: u16,
+        element_bits: u16,
+        index: Box<[RegisterSlice]>,
+        mask: Box<[RegisterSlice]>,
+        destination: Box<[RegisterSlice]>,
+    },
+    /// AVX2 VMASKMOVPS load or store: each 32-bit lane transfers only when
+    /// its mask sign bit is set.
+    X86MaskedMove {
+        store: bool,
+        address: EffectiveAddress,
+        element_bits: u16,
+        mask: Box<[RegisterSlice]>,
+        data: Box<[RegisterSlice]>,
     },
     /// Transfer two consecutive elements into one resulting memory state.
     /// The second address is the first plus `element_bits / 8`, wrapped to

@@ -967,6 +967,20 @@ fn render_instructions(
                     };
                     assignment(binding, rhs)
                 }
+                Effect::X86Gather { .. } => "observe_effect(x86_gather());".to_owned(),
+                Effect::X86MaskedMove { .. } => "observe_effect(x86_masked_move());".to_owned(),
+                Effect::WritePair {
+                    first_value,
+                    second_value,
+                    ..
+                } => {
+                    let first = expression.value(first_value);
+                    let second = expression.value(second_value);
+                    match binding.writes.as_slice() {
+                        [a, b] => format!("(d{a}, d{b}) = ({first}, {second});"),
+                        _ => format!("observe_effect(write_pair({first}, {second}));"),
+                    }
+                }
                 Effect::StorePair {
                     address,
                     element_bits,
@@ -2450,6 +2464,17 @@ impl Expression<'_> {
                 let low = self.value(low);
                 let high = self.value(high);
                 format!("packed_float_convert_{op:?}{bits}({low}, {high})")
+            }
+            Value::PackedPermuteDwords { indices, low, high } => {
+                let indices = self.value(indices);
+                let low = self.value(low);
+                let high = self.value(high);
+                format!("packed_permute_dwords({indices}, {low}, {high})")
+            }
+            Value::PackedShuffleBytes { value, control } => {
+                let value = self.value(value);
+                let control = self.value(control);
+                format!("packed_shuffle_bytes({value}, {control})")
             }
             Value::Select {
                 condition,

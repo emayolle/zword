@@ -265,6 +265,15 @@ impl<'a> Resolver<'a> {
                 self.observe_value(low, binding, accesses);
                 self.observe_value(high, binding, accesses);
             }
+            Value::PackedPermuteDwords { indices, low, high } => {
+                self.observe_value(indices, binding, accesses);
+                self.observe_value(low, binding, accesses);
+                self.observe_value(high, binding, accesses);
+            }
+            Value::PackedShuffleBytes { value, control } => {
+                self.observe_value(value, binding, accesses);
+                self.observe_value(control, binding, accesses);
+            }
             Value::Arm32Select8 { left, right, ge } => {
                 self.observe_value(left, binding, accesses);
                 self.observe_value(right, binding, accesses);

@@ -495,7 +495,9 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::PackedFloat { bits, .. }
             | Value::PackedFloatFused { bits, .. }
             | Value::Select { bits, .. } => *bits,
-            Value::PackedFloatConvert { .. } => 128,
+            Value::PackedFloatConvert { .. }
+            | Value::PackedPermuteDwords { .. }
+            | Value::PackedShuffleBytes { .. } => 128,
             Value::MultiplyHigh { .. } => 64,
             Value::X86FloatConvert { to_bits, .. } => *to_bits,
             Value::X87Float {
@@ -790,6 +792,17 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 x86_packed_convert_pair(*op, *bits, low, high)
                     .ok_or_else(|| Stop::Unmodeled("packed float convert shape".to_owned()))?
             }
+            Value::PackedPermuteDwords { indices, low, high } => {
+                let indices = self.value(indices)?;
+                let low = self.value(low)?;
+                let high = self.value(high)?;
+                crate::ir::packed_permute_dwords(indices, low, high)
+            }
+            Value::PackedShuffleBytes { value, control } => {
+                let value = self.value(value)?;
+                let control = self.value(control)?;
+                crate::ir::packed_shuffle_bytes(value, control)
+            }
             Value::Select {
                 condition,
                 when_true,
@@ -941,6 +954,17 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             } => {
                 let value = self.value(value)?;
                 self.write_location(destination, value, *zero_extend_upper)?;
+            }
+            Effect::WritePair {
+                first,
+                first_value,
+                second,
+                second_value,
+            } => {
+                let first_value = self.value(first_value)?;
+                let second_value = self.value(second_value)?;
+                self.write_location(first, first_value, false)?;
+                self.write_location(second, second_value, false)?;
             }
             Effect::StorePair {
                 address,
@@ -2847,6 +2871,8 @@ fn value_name(value: &Value) -> &'static str {
         Value::PackedFloat { .. } => "packed_float",
         Value::PackedFloatFused { .. } => "packed_float_fused",
         Value::PackedFloatConvert { .. } => "packed_float_convert",
+        Value::PackedPermuteDwords { .. } => "packed_permute_dwords",
+        Value::PackedShuffleBytes { .. } => "packed_shuffle_bytes",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",
         Value::Select { .. } => "select",

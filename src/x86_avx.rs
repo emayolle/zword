@@ -7,8 +7,8 @@
 use iced_x86::{EncodingKind, Instruction, Mnemonic, OpKind, Register};
 
 use super::{
-    BinaryOp, Effect, EffectiveAddress, LiftStatus, Location, PackedFloatFusedOp, PackedFloatOp,
-    RegisterSlice, Value, X86FloatOp, binary, effective_address_with_absolute, read,
+    BinaryOp, Effect, EffectiveAddress, LiftStatus, Location, PackedBinaryOp, PackedFloatFusedOp,
+    PackedFloatOp, RegisterSlice, Value, X86FloatOp, binary, effective_address_with_absolute, read,
     register_slice_for, zero_extends,
 };
 
@@ -29,17 +29,22 @@ pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>
     use Mnemonic::*;
     match instruction.mnemonic() {
         // Data movement.
-        Vmovaps | Vmovupd | Vmovdqa | Vmovdqu => move_vector(instruction),
+        Vmovaps | Vmovupd | Vmovdqa | Vmovdqu | Vmovups => move_vector(instruction),
         Vmovsd => scalar_move(instruction, 64, false),
         Vmovss => scalar_move(instruction, 32, false),
         Vmovd => scalar_move(instruction, 32, true),
         Vmovq => scalar_move(instruction, 64, true),
+        Vmovlps => scalar_store_lane(instruction, 0),
+        Vmovhps => scalar_store_lane(instruction, 64),
         Vzeroupper => Some((LiftStatus::Exact, clear_upper_roots())),
         Vzeroall => Some((LiftStatus::Exact, clear_all_roots())),
         // Packed logic.
-        Vxorps | Vxorpd => packed_logic(instruction, BinaryOp::Xor),
-        Vandps | Vandpd => packed_logic(instruction, BinaryOp::And),
-        Vorps | Vorpd => packed_logic(instruction, BinaryOp::Or),
+        Vxorps | Vxorpd | Vpxor => packed_logic(instruction, BinaryOp::Xor),
+        Vandps | Vandpd | Vpand => packed_logic(instruction, BinaryOp::And),
+        Vorps | Vorpd | Vpor => packed_logic(instruction, BinaryOp::Or),
+        Vandnps => packed_andnot(instruction),
+        Vpcmpeqd => packed_integer_compare(instruction, PackedBinaryOp::CompareEqual, 32),
+        Vpcmpgtd => packed_integer_compare(instruction, PackedBinaryOp::CompareGreaterSigned, 32),
         // Packed floating-point arithmetic (ps = 32-bit lanes, pd = 64-bit).
         Vaddps | Vaddpd => packed_float(instruction, PackedFloatOp::Add),
         Vsubps | Vsubpd => packed_float(instruction, PackedFloatOp::Subtract),
@@ -47,6 +52,8 @@ pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>
         Vdivps | Vdivpd => packed_float(instruction, PackedFloatOp::Divide),
         Vminps | Vminpd => packed_float(instruction, PackedFloatOp::Minimum),
         Vmaxps | Vmaxpd => packed_float(instruction, PackedFloatOp::Maximum),
+        Vsqrtps => packed_sqrt(instruction, 32),
+        Vcmpps | Vcmppd => packed_float_compare(instruction),
         // Scalar floating-point arithmetic.
         Vaddss => scalar_float(instruction, PackedFloatOp::Add, 32),
         Vaddsd => scalar_float(instruction, PackedFloatOp::Add, 64),
@@ -84,23 +91,60 @@ pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>
         // Broadcast a scalar lane across the destination.
         Vbroadcastsd => broadcast(instruction, 64),
         Vbroadcastss => broadcast(instruction, 32),
+        Vbroadcasti128 => broadcast128(instruction),
+        Vpbroadcastb => broadcast(instruction, 8),
+        Vpbroadcastw => broadcast(instruction, 16),
+        Vpbroadcastd => broadcast(instruction, 32),
+        Vpbroadcastq => broadcast(instruction, 64),
+        // Packed zero extension.
+        Vpmovzxbd => zero_extend_lanes(instruction, 8, 32),
+        Vpmovzxwd => zero_extend_lanes(instruction, 16, 32),
+        Vpmovzxdq => zero_extend_lanes(instruction, 32, 64),
+        Vpmovzxbw => zero_extend_lanes(instruction, 8, 16),
         // Lane rearrangements, blends, inserts and extracts.
         Vunpcklpd => unpack(instruction, 64, false),
         Vunpckhpd => unpack(instruction, 64, true),
         Vunpcklps => unpack(instruction, 32, false),
         Vunpckhps => unpack(instruction, 32, true),
+        Vshufpd => shufpd(instruction),
         Vblendpd => blend(instruction, 64),
         Vblendps => blend(instruction, 32),
+        Vpblendd => blend(instruction, 32),
+        Vpblendw => blend(instruction, 16),
         Vinsertps => insertps(instruction),
-        Vextractps => extractps(instruction),
-        // Insert a 128-bit chunk into a 256-bit vector.
-        Vinsertf32x4 | Vinsertf64x2 | Vinserti32x4 | Vinserti64x2 => insert128(instruction),
+        Vextractps => extract_lane(instruction, 32),
+        Vpextrb => extract_lane(instruction, 8),
+        Vpextrw => extract_lane(instruction, 16),
+        Vpextrd => extract_lane(instruction, 32),
+        Vpextrq => extract_lane(instruction, 64),
+        Vpinsrb => insert_lane(instruction, 8),
+        Vpinsrw => insert_lane(instruction, 16),
+        Vpinsrd => insert_lane(instruction, 32),
+        Vpinsrq => insert_lane(instruction, 64),
+        Vmovmskps => movmskps(instruction),
+        Vpslld => packed_shift_left(instruction, 32),
+        Vpsllw => packed_shift_left(instruction, 16),
+        Vpsllq => packed_shift_left(instruction, 64),
+        Vpermd => permd(instruction),
+        Vpshufb => shuffle_bytes(instruction),
+        Vgatherdps | Vpgatherdd => gather_load(instruction, 32),
+        Vgatherqps => gather_load(instruction, 64),
+        Vmaskmovps => masked_move(instruction, 32),
+        // Insert or extract a 128-bit chunk of a 256-bit vector.
+        Vinsertf128 | Vinserti128 | Vinsertf32x4 | Vinsertf64x2 | Vinserti32x4 | Vinserti64x2 => {
+            insert128(instruction)
+        }
+        Vextractf128 | Vextracti128 => extract128(instruction),
+        Vperm2f128 | Vperm2i128 => perm2f128(instruction),
         // Packed fused multiply-add/subtract.
         Vfmadd132pd | Vfmadd213pd | Vfmadd231pd | Vfmadd132ps | Vfmadd213ps | Vfmadd231ps => {
             fused(instruction, PackedFloatFusedOp::MultiplyAdd)
         }
         Vfmsub132pd | Vfmsub213pd | Vfmsub231pd | Vfmsub132ps | Vfmsub213ps | Vfmsub231ps => {
             fused(instruction, PackedFloatFusedOp::MultiplySubtract)
+        }
+        Vfnmadd132pd | Vfnmadd213pd | Vfnmadd231pd | Vfnmadd132ps | Vfnmadd213ps | Vfnmadd231ps => {
+            fused(instruction, PackedFloatFusedOp::NegativeMultiplyAdd)
         }
         // Packed double-precision lane permutation (256-bit only).
         Vpermpd => permpd(instruction),
@@ -479,6 +523,38 @@ fn scalar_move(
     }
 }
 
+/// VMOVLPS/VMOVHPS memory store: write one 64-bit lane of an XMM register.
+fn scalar_store_lane(instruction: &Instruction, low_bit: u8) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 2
+        || instruction.op0_kind() != OpKind::Memory
+        || instruction.op1_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let register = instruction.op1_register();
+    if !register.is_xmm() || register.number() >= 32 {
+        return None;
+    }
+    let value = read(Location::Register {
+        slice: RegisterSlice {
+            root: format!("xmm{}", register.number()).into(),
+            low_bit,
+            bits: 64,
+        },
+    });
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::Write {
+            destination: Location::Memory {
+                address: effective_address_with_absolute(instruction, true)?,
+                bits: 64,
+            },
+            value,
+            zero_extend_upper: false,
+        }],
+    ))
+}
+
 fn packed_binary(
     instruction: &Instruction,
     make: impl Fn(Value, Value, u16) -> Value,
@@ -527,6 +603,60 @@ fn packed_logic(instruction: &Instruction, op: BinaryOp) -> Option<(LiftStatus, 
     })
 }
 
+fn packed_andnot(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    let one = constant(1);
+    let high = binary(BinaryOp::ShiftLeft, one.clone(), constant(64), HALF_BITS);
+    let all_ones = binary(BinaryOp::Subtract, high, one, HALF_BITS);
+    packed_binary(instruction, |left, right, bits| {
+        let inverted = binary(BinaryOp::Xor, left, all_ones.clone(), bits);
+        binary(BinaryOp::And, inverted, right, bits)
+    })
+}
+
+fn packed_integer_compare(
+    instruction: &Instruction,
+    op: PackedBinaryOp,
+    lane_bits: u16,
+) -> Option<(LiftStatus, Vec<Effect>)> {
+    packed_binary(instruction, |left, right, bits| Value::PackedBinary {
+        op,
+        left: Box::new(left),
+        right: Box::new(right),
+        bits,
+        lane_bits,
+    })
+}
+
+fn packed_sqrt(instruction: &Instruction, lane_bits: u16) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() < 2 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let number = destination.number();
+    let width = register_bits(destination)?;
+    let source = VectorOperand::from_operand(instruction, 1, Some(width))?;
+    let halves = width / HALF_BITS;
+    let mut effects = Vec::with_capacity(usize::from(halves) + 1);
+    for half in 0..halves {
+        let value = source.read_bits(half * HALF_BITS, HALF_BITS)?;
+        effects.push(whole_write(
+            number,
+            half as usize,
+            Value::PackedFloat {
+                op: PackedFloatOp::SquareRoot,
+                left: Box::new(value.clone()),
+                right: Box::new(value),
+                bits: HALF_BITS,
+                lane_bits,
+            },
+        ));
+    }
+    if width == HALF_BITS {
+        effects.push(zero_high(number));
+    }
+    Some((LiftStatus::Exact, effects))
+}
+
 fn packed_float(instruction: &Instruction, op: PackedFloatOp) -> Option<(LiftStatus, Vec<Effect>)> {
     let lane_bits: u16 = if matches!(
         instruction.mnemonic(),
@@ -548,6 +678,57 @@ fn packed_float(instruction: &Instruction, op: PackedFloatOp) -> Option<(LiftSta
         bits,
         lane_bits,
     })
+}
+
+fn packed_float_compare(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 4 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let number = destination.number();
+    let width = register_bits(destination)?;
+    let left = VectorOperand::from_operand(instruction, 1, Some(width))?;
+    let right = VectorOperand::from_operand(instruction, 2, Some(width))?;
+    let imm = immediate(instruction, 3)? as u8;
+    let op = match imm {
+        0x00 => PackedFloatOp::Equal,
+        0x01 => PackedFloatOp::Less,
+        0x02 => PackedFloatOp::LessEqual,
+        0x03 => PackedFloatOp::Unordered,
+        0x04 => PackedFloatOp::NotEqual,
+        0x05 => PackedFloatOp::NotLess,
+        0x06 => PackedFloatOp::NotLessEqual,
+        0x07 => PackedFloatOp::Ordered,
+        0x0c => PackedFloatOp::NotEqualOrdered,
+        _ => return None,
+    };
+    let lane_bits = if matches!(instruction.mnemonic(), Mnemonic::Vcmpps) {
+        32
+    } else {
+        64
+    };
+    let halves = width / HALF_BITS;
+    let mut effects = Vec::with_capacity(usize::from(halves) + 1);
+    for half in 0..halves {
+        let offset = half * HALF_BITS;
+        let left_value = left.read_bits(offset, HALF_BITS)?;
+        let right_value = right.read_bits(offset, HALF_BITS)?;
+        effects.push(whole_write(
+            number,
+            half as usize,
+            Value::PackedFloat {
+                op,
+                left: Box::new(left_value),
+                right: Box::new(right_value),
+                bits: HALF_BITS,
+                lane_bits,
+            },
+        ));
+    }
+    if width == HALF_BITS {
+        effects.push(zero_high(number));
+    }
+    Some((LiftStatus::Exact, effects))
 }
 
 fn scalar_float(
@@ -738,6 +919,75 @@ fn broadcast(instruction: &Instruction, lane_bits: u8) -> Option<(LiftStatus, Ve
     Some((LiftStatus::Exact, effects))
 }
 
+fn broadcast128(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() < 2 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let number = destination.number();
+    let width = register_bits(destination)?;
+    let source = VectorOperand::from_operand(instruction, 1, Some(HALF_BITS))?;
+    let value = source.read_bits(0, HALF_BITS)?;
+    let halves = width / HALF_BITS;
+    let mut effects = Vec::with_capacity(usize::from(halves) + 1);
+    for half in 0..halves {
+        effects.push(whole_write(number, half as usize, value.clone()));
+    }
+    if width == HALF_BITS {
+        effects.push(zero_high(number));
+    }
+    Some((LiftStatus::Exact, effects))
+}
+
+fn zero_extend_lanes(
+    instruction: &Instruction,
+    source_lane_bits: u16,
+    destination_lane_bits: u16,
+) -> Option<(LiftStatus, Vec<Effect>)> {
+    if source_lane_bits >= destination_lane_bits
+        || destination_lane_bits % source_lane_bits != 0
+        || instruction.op_count() < 2
+        || instruction.op0_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let number = destination.number();
+    let width = register_bits(destination)?;
+    let lanes = width / destination_lane_bits;
+    let source_bits = lanes * source_lane_bits;
+    let source = VectorOperand::from_operand(instruction, 1, None)?;
+    if source.width() < source_bits {
+        return None;
+    }
+    let lanes_per_half = HALF_BITS / destination_lane_bits;
+    let halves = width / HALF_BITS;
+    let mut effects = Vec::with_capacity(usize::from(halves) + 1);
+    for half in 0..halves {
+        let mut terms = Vec::with_capacity(usize::from(lanes_per_half));
+        for lane in 0..lanes_per_half {
+            let index = u64::from(half) * u64::from(lanes_per_half) + u64::from(lane);
+            let value = source.lane(index, source_lane_bits)?;
+            let term = if lane == 0 {
+                value
+            } else {
+                binary(
+                    BinaryOp::ShiftLeft,
+                    value,
+                    constant(u64::from(lane) * u64::from(destination_lane_bits)),
+                    HALF_BITS,
+                )
+            };
+            terms.push(term);
+        }
+        effects.push(whole_write(number, half as usize, or_all(terms)));
+    }
+    if width == HALF_BITS {
+        effects.push(zero_high(number));
+    }
+    Some((LiftStatus::Exact, effects))
+}
+
 /// The value whose lane `i` is lane `picks[i].1` of `picks[i].0`.
 fn gather(picks: &[(&VectorOperand, u64)], lane_bits: u16) -> Option<Value> {
     let mut terms = Vec::with_capacity(picks.len());
@@ -788,6 +1038,34 @@ fn unpack(
         }
         let value = gather(&picks, lane_bits)?;
         effects.push(whole_write(number, index as usize, value));
+    }
+    if width == HALF_BITS {
+        effects.push(zero_high(number));
+    }
+    Some((LiftStatus::Exact, effects))
+}
+
+/// VSHUFPD: within each 128-bit lane, the low quadword comes from the first
+/// source and the high quadword from the second, indexed by the immediate.
+fn shufpd(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 4 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let number = destination.number();
+    let width = register_bits(destination)?;
+    let left = VectorOperand::from_operand(instruction, 1, Some(width))?;
+    let right = VectorOperand::from_operand(instruction, 2, Some(width))?;
+    let imm = immediate(instruction, 3)?;
+    let halves = width / HALF_BITS;
+    let mut effects = Vec::with_capacity(usize::from(halves) + 1);
+    for half in 0..halves {
+        let base = u64::from(half) * 2;
+        let low_pick = base + ((imm >> (2 * half)) & 1);
+        let high_pick = base + ((imm >> (2 * half + 1)) & 1);
+        let picks = [(&left, low_pick), (&right, high_pick)];
+        let value = gather(&picks, 64)?;
+        effects.push(whole_write(number, half as usize, value));
     }
     if width == HALF_BITS {
         effects.push(zero_high(number));
@@ -905,9 +1183,9 @@ fn insertps(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
     ))
 }
 
-/// VEXTRACTPS: store one 32-bit lane of a source XMM register to a
+/// VEXTRACTPS/VPEXTRB/W/D/Q: store one lane of a source XMM register to a
 /// general register (zero-extended) or memory.
-fn extractps(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+fn extract_lane(instruction: &Instruction, lane_bits: u16) -> Option<(LiftStatus, Vec<Effect>)> {
     if instruction.op_count() != 3 || instruction.op1_kind() != OpKind::Register {
         return None;
     }
@@ -917,12 +1195,13 @@ fn extractps(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
     }
     let number = source.number();
     let imm = immediate(instruction, 2)?;
-    let lane = imm & 3;
+    let lanes = 128 / u64::from(lane_bits);
+    let lane = imm % lanes;
     let value = read(Location::Register {
         slice: RegisterSlice {
             root: format!("xmm{number}").into(),
-            low_bit: (lane * 32) as u8,
-            bits: 32,
+            low_bit: (lane * u64::from(lane_bits)) as u8,
+            bits: lane_bits as u8,
         },
     });
     let effect = match instruction.op0_kind() {
@@ -933,10 +1212,10 @@ fn extractps(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
                 Location::Register { slice } => u16::from(slice.bits),
                 Location::Memory { .. } => return None,
             };
-            if bits < 32 {
+            if bits < lane_bits {
                 return None;
             }
-            let value = if bits > 32 {
+            let value = if bits > lane_bits {
                 Value::Extend {
                     value: Box::new(value),
                     bits,
@@ -955,7 +1234,7 @@ fn extractps(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
         OpKind::Memory => Effect::Write {
             destination: Location::Memory {
                 address: effective_address_with_absolute(instruction, true)?,
-                bits: 32,
+                bits: lane_bits,
             },
             value,
             zero_extend_upper: false,
@@ -963,6 +1242,243 @@ fn extractps(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
         _ => return None,
     };
     Some((LiftStatus::Exact, vec![effect]))
+}
+
+/// VPINSRB/W/D/Q: copy the first source XMM register and replace one lane
+/// with the low bits of a general-register or memory source.
+fn insert_lane(instruction: &Instruction, lane_bits: u16) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 4
+        || instruction.op0_kind() != OpKind::Register
+        || instruction.op1_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let source1 = instruction.op1_register();
+    if !destination.is_xmm() || !source1.is_xmm() {
+        return None;
+    }
+    if destination.number() >= 32 || source1.number() >= 32 {
+        return None;
+    }
+    let number = destination.number();
+    let imm = immediate(instruction, 3)?;
+    let lanes = 128 / u64::from(lane_bits);
+    let destination_lane = imm % lanes;
+    let source = match instruction.op_kind(2) {
+        OpKind::Register => {
+            let slice = register_slice_for(instruction, instruction.op2_register())?;
+            read(Location::Register {
+                slice: RegisterSlice {
+                    root: slice.root,
+                    low_bit: 0,
+                    bits: lane_bits as u8,
+                },
+            })
+        }
+        OpKind::Memory => read(Location::Memory {
+            address: effective_address_with_absolute(instruction, true)?,
+            bits: lane_bits,
+        }),
+        _ => return None,
+    };
+    let source = Value::Extend {
+        value: Box::new(source),
+        bits: HALF_BITS,
+        signed: false,
+    };
+    let base = VectorOperand::Register {
+        number: source1.number(),
+        bits: 128,
+    };
+    let mut terms = Vec::with_capacity(lanes as usize);
+    for lane in 0..lanes {
+        let value = if lane == destination_lane {
+            source.clone()
+        } else {
+            base.lane(lane, lane_bits)?
+        };
+        let term = if lane == 0 {
+            value
+        } else {
+            binary(
+                BinaryOp::ShiftLeft,
+                value,
+                constant(lane * u64::from(lane_bits)),
+                HALF_BITS,
+            )
+        };
+        terms.push(term);
+    }
+    Some((
+        LiftStatus::Exact,
+        vec![whole_write(number, 0, or_all(terms)), zero_high(number)],
+    ))
+}
+
+/// VMOVMSKPS: collect the sign bit of each 32-bit lane into a general register.
+fn movmskps(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 2
+        || instruction.op0_kind() != OpKind::Register
+        || instruction.op1_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let source = instruction.op1_register();
+    let width = register_bits(source)?;
+    let slice = register_slice_for(instruction, instruction.op0_register())?;
+    let destination = Location::Register { slice };
+    let bits = match &destination {
+        Location::Register { slice } => u16::from(slice.bits),
+        Location::Memory { .. } => return None,
+    };
+    if !matches!(bits, 32 | 64) {
+        return None;
+    }
+    let lanes = width / 32;
+    if lanes > bits {
+        return None;
+    }
+    let mut terms = Vec::with_capacity(usize::from(lanes));
+    for lane in 0..u64::from(lanes) {
+        let offset = lane * 32 + 31;
+        let half = (offset / u64::from(HALF_BITS)) as usize;
+        let local = (offset % u64::from(HALF_BITS)) as u8;
+        let sign = read(Location::Register {
+            slice: RegisterSlice {
+                root: root_name(source.number(), half).into(),
+                low_bit: local,
+                bits: 1,
+            },
+        });
+        let sign = Value::Extend {
+            value: Box::new(sign),
+            bits,
+            signed: false,
+        };
+        let term = if lane == 0 {
+            sign
+        } else {
+            binary(BinaryOp::ShiftLeft, sign, constant(lane), bits)
+        };
+        terms.push(term);
+    }
+    let value = or_all_width(terms, bits);
+    let zero_extend_upper = zero_extends(&destination);
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::Write {
+            destination,
+            value,
+            zero_extend_upper,
+        }],
+    ))
+}
+
+/// VPSLLW/D/Q with an immediate count.
+fn packed_shift_left(
+    instruction: &Instruction,
+    lane_bits: u16,
+) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 3 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let number = destination.number();
+    let width = register_bits(destination)?;
+    let source = VectorOperand::from_operand(instruction, 1, Some(width))?;
+    let amount = u8::try_from(immediate(instruction, 2)?).ok()?;
+    let halves = width / HALF_BITS;
+    let mut effects = Vec::with_capacity(usize::from(halves) + 1);
+    for half in 0..halves {
+        let value = source.read_bits(half * HALF_BITS, HALF_BITS)?;
+        effects.push(whole_write(
+            number,
+            half as usize,
+            Value::PackedShiftLeft {
+                value: Box::new(value),
+                bits: HALF_BITS,
+                lane_bits,
+                amount,
+            },
+        ));
+    }
+    if width == HALF_BITS {
+        effects.push(zero_high(number));
+    }
+    Some((LiftStatus::Exact, effects))
+}
+
+/// VPERMD: permute eight 32-bit lanes under the indices in the first source.
+fn permd(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 3 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if !destination.is_ymm() || destination.number() >= 32 {
+        return None;
+    }
+    let number = destination.number();
+    let indices = VectorOperand::from_operand(instruction, 1, Some(256))?;
+    let source = VectorOperand::from_operand(instruction, 2, Some(256))?;
+    let low_source = source.read_bits(0, HALF_BITS)?;
+    let high_source = source.read_bits(HALF_BITS, HALF_BITS)?;
+    let mut values = Vec::with_capacity(2);
+    for half in 0..2usize {
+        let index_half = indices.read_bits((half as u16) * HALF_BITS, HALF_BITS)?;
+        values.push(Value::PackedPermuteDwords {
+            indices: Box::new(index_half),
+            low: Box::new(low_source.clone()),
+            high: Box::new(high_source.clone()),
+        });
+    }
+    let mut values = values.into_iter();
+    let first_value = values.next()?;
+    let second_value = values.next()?;
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::WritePair {
+            first: Location::Register {
+                slice: whole_slice(number, 0),
+            },
+            first_value: Box::new(first_value),
+            second: Location::Register {
+                slice: whole_slice(number, 1),
+            },
+            second_value: Box::new(second_value),
+        }],
+    ))
+}
+
+/// VPSHUFB: shuffle bytes within each 128-bit lane under the control operand.
+fn shuffle_bytes(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 3 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let number = destination.number();
+    let width = register_bits(destination)?;
+    let value_operand = VectorOperand::from_operand(instruction, 1, Some(width))?;
+    let control_operand = VectorOperand::from_operand(instruction, 2, Some(width))?;
+    let halves = width / HALF_BITS;
+    let mut effects = Vec::with_capacity(usize::from(halves) + 1);
+    for half in 0..halves {
+        let offset = half * HALF_BITS;
+        let value = value_operand.read_bits(offset, HALF_BITS)?;
+        let control = control_operand.read_bits(offset, HALF_BITS)?;
+        effects.push(whole_write(
+            number,
+            half as usize,
+            Value::PackedShuffleBytes {
+                value: Box::new(value),
+                control: Box::new(control),
+            },
+        ));
+    }
+    if width == HALF_BITS {
+        effects.push(zero_high(number));
+    }
+    Some((LiftStatus::Exact, effects))
 }
 
 fn insert128(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
@@ -1008,6 +1524,81 @@ fn insert128(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
     ))
 }
 
+/// VEXTRACTF128/VEXTRACTI128: write one 128-bit lane of a YMM register to
+/// an XMM register or memory.
+fn extract128(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 3 || instruction.op1_kind() != OpKind::Register {
+        return None;
+    }
+    let source = instruction.op1_register();
+    if !source.is_ymm() || source.number() >= 32 {
+        return None;
+    }
+    let imm = immediate(instruction, 2)?;
+    let lane = (imm & 1) as usize;
+    let value = whole_read(source.number(), lane);
+    match instruction.op0_kind() {
+        OpKind::Register => {
+            let destination = instruction.op0_register();
+            if !destination.is_xmm() || destination.number() >= 32 {
+                return None;
+            }
+            let number = destination.number();
+            Some((
+                LiftStatus::Exact,
+                vec![whole_write(number, 0, value), zero_high(number)],
+            ))
+        }
+        OpKind::Memory => Some((
+            LiftStatus::Exact,
+            vec![Effect::Write {
+                destination: Location::Memory {
+                    address: effective_address_with_absolute(instruction, true)?,
+                    bits: HALF_BITS,
+                },
+                value,
+                zero_extend_upper: false,
+            }],
+        )),
+        _ => None,
+    }
+}
+
+/// VPERM2F128/VPERM2I128: select each 128-bit destination lane from either
+/// source lane, or zero it, as controlled by the immediate.
+fn perm2f128(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 4 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if !destination.is_ymm() || destination.number() >= 32 {
+        return None;
+    }
+    let number = destination.number();
+    let source1 = VectorOperand::from_operand(instruction, 1, Some(256))?;
+    let source2 = VectorOperand::from_operand(instruction, 2, Some(256))?;
+    let imm = immediate(instruction, 3)?;
+    let select = |control: u64, zero_bit: u64| -> Option<Value> {
+        if (imm >> zero_bit) & 1 != 0 {
+            return Some(constant(0));
+        }
+        let selector = (imm >> control) & 3;
+        let (source, half) = match selector {
+            0 => (&source1, 0),
+            1 => (&source1, 1),
+            2 => (&source2, 0),
+            _ => (&source2, 1),
+        };
+        source.read_bits(half * HALF_BITS, HALF_BITS)
+    };
+    let low = select(0, 3)?;
+    let high = select(4, 7)?;
+    Some((
+        LiftStatus::Exact,
+        vec![whole_write(number, 0, low), whole_write(number, 1, high)],
+    ))
+}
+
 fn fused(instruction: &Instruction, op: PackedFloatFusedOp) -> Option<(LiftStatus, Vec<Effect>)> {
     if instruction.op_count() != 3 || instruction.op0_kind() != OpKind::Register {
         return None;
@@ -1017,12 +1608,24 @@ fn fused(instruction: &Instruction, op: PackedFloatFusedOp) -> Option<(LiftStatu
     let width = register_bits(destination)?;
     use Mnemonic::*;
     let (lane_bits, left_role, right_role, addend_role) = match instruction.mnemonic() {
-        Vfmadd132pd | Vfmsub132pd => (64, Role::Destination, Role::Source2, Role::Source1),
-        Vfmadd213pd | Vfmsub213pd => (64, Role::Destination, Role::Source1, Role::Source2),
-        Vfmadd231pd | Vfmsub231pd => (64, Role::Source1, Role::Source2, Role::Destination),
-        Vfmadd132ps | Vfmsub132ps => (32, Role::Destination, Role::Source2, Role::Source1),
-        Vfmadd213ps | Vfmsub213ps => (32, Role::Destination, Role::Source1, Role::Source2),
-        Vfmadd231ps | Vfmsub231ps => (32, Role::Source1, Role::Source2, Role::Destination),
+        Vfmadd132pd | Vfmsub132pd | Vfnmadd132pd => {
+            (64, Role::Destination, Role::Source2, Role::Source1)
+        }
+        Vfmadd213pd | Vfmsub213pd | Vfnmadd213pd => {
+            (64, Role::Destination, Role::Source1, Role::Source2)
+        }
+        Vfmadd231pd | Vfmsub231pd | Vfnmadd231pd => {
+            (64, Role::Source1, Role::Source2, Role::Destination)
+        }
+        Vfmadd132ps | Vfmsub132ps | Vfnmadd132ps => {
+            (32, Role::Destination, Role::Source2, Role::Source1)
+        }
+        Vfmadd213ps | Vfmsub213ps | Vfnmadd213ps => {
+            (32, Role::Destination, Role::Source1, Role::Source2)
+        }
+        Vfmadd231ps | Vfmsub231ps | Vfnmadd231ps => {
+            (32, Role::Source1, Role::Source2, Role::Destination)
+        }
         _ => return None,
     };
     let destination_operand = VectorOperand::Register {
@@ -1057,6 +1660,98 @@ fn fused(instruction: &Instruction, op: PackedFloatFusedOp) -> Option<(LiftStatu
         effects.push(zero_high(number));
     }
     Some((LiftStatus::Exact, effects))
+}
+
+fn register_roots(register: Register) -> Option<Vec<RegisterSlice>> {
+    let bits = register_bits(register)?;
+    let halves = bits / HALF_BITS;
+    Some(
+        (0..halves)
+            .map(|half| whole_slice(register.number(), half as usize))
+            .collect(),
+    )
+}
+
+/// VGATHERDPS/VGATHERQPS/VPGATHERDD.
+fn gather_load(instruction: &Instruction, index_bits: u16) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 3
+        || instruction.op0_kind() != OpKind::Register
+        || instruction.op1_kind() != OpKind::Memory
+        || instruction.op2_kind() != OpKind::Register
+        || !instruction.is_vsib()
+    {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let mask = instruction.op2_register();
+    let destination_width = register_bits(destination)?;
+    let mask_width = register_bits(mask)?;
+    if destination_width != mask_width {
+        return None;
+    }
+    let element_bits = 32u16;
+    let elements = destination_width / element_bits;
+    let index_register = instruction.memory_index();
+    let index_width = register_bits(index_register)?;
+    if index_width != elements * index_bits {
+        return None;
+    }
+    let base = match instruction.memory_base() {
+        Register::None => None,
+        register => Some(register_slice_for(instruction, register)?),
+    };
+    let scale = u8::try_from(instruction.memory_index_scale()).ok()?;
+    if !matches!(scale, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::X86Gather {
+            base,
+            displacement: instruction.memory_displacement64() as i64,
+            scale,
+            index_bits,
+            element_bits,
+            index: register_roots(index_register)?.into_boxed_slice(),
+            mask: register_roots(mask)?.into_boxed_slice(),
+            destination: register_roots(destination)?.into_boxed_slice(),
+        }],
+    ))
+}
+
+/// VMASKMOVPS load or store.
+fn masked_move(instruction: &Instruction, element_bits: u16) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 3 || instruction.op1_kind() != OpKind::Register {
+        return None;
+    }
+    let mask = instruction.op1_register();
+    let mask_width = register_bits(mask)?;
+    let store = instruction.op0_kind() == OpKind::Memory;
+    let (data_register, memory_index) = if store {
+        if instruction.op2_kind() != OpKind::Register {
+            return None;
+        }
+        (instruction.op2_register(), 0u32)
+    } else {
+        if instruction.op0_kind() != OpKind::Register || instruction.op2_kind() != OpKind::Memory {
+            return None;
+        }
+        (instruction.op0_register(), 2u32)
+    };
+    if register_bits(data_register)? != mask_width {
+        return None;
+    }
+    let address = effective_address_with_absolute(instruction, memory_index == 0)?;
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::X86MaskedMove {
+            store,
+            address,
+            element_bits,
+            mask: register_roots(mask)?.into_boxed_slice(),
+            data: register_roots(data_register)?.into_boxed_slice(),
+        }],
+    ))
 }
 
 fn permpd(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
@@ -1096,19 +1791,25 @@ enum Role {
     Source2,
 }
 
-fn or_all(mut terms: Vec<Value>) -> Value {
+fn or_all(terms: Vec<Value>) -> Value {
+    or_all_width(terms, HALF_BITS)
+}
+
+fn or_all_width(mut terms: Vec<Value>, bits: u16) -> Value {
     while terms.len() > 1 {
         let mut next = Vec::with_capacity(terms.len().div_ceil(2));
         let mut iter = terms.into_iter();
         while let Some(left) = iter.next() {
             next.push(match iter.next() {
-                Some(right) => binary(BinaryOp::Or, left, right, HALF_BITS),
+                Some(right) => binary(BinaryOp::Or, left, right, bits),
                 None => left,
             });
         }
         terms = next;
     }
-    terms.pop().unwrap_or_else(|| constant(0))
+    terms
+        .pop()
+        .unwrap_or_else(|| Value::Constant { value: 0, bits })
 }
 
 fn constant(value: u64) -> Value {
@@ -1564,6 +2265,43 @@ mod tests {
             reg(&after, "ymm2"),
             assemble(&[lane(low, 1, 64), lane(high, 1, 64)], 64)
         );
+    }
+
+    #[test]
+    fn permd_permutes_dwords_through_both_source_roots() {
+        fn expected(before: &eval::Machine, index: &str, source: &str) -> (u128, u128) {
+            let index_low = reg(before, &format!("xmm{index}"));
+            let index_high = reg(before, &format!("ymm{index}"));
+            let source_low = reg(before, &format!("xmm{source}"));
+            let source_high = reg(before, &format!("ymm{source}"));
+            let pick = |position: usize| -> u128 {
+                let control = if position < 4 {
+                    lane(index_low, position as u32, 32)
+                } else {
+                    lane(index_high, (position - 4) as u32, 32)
+                };
+                let selected = (control & 7) as u32;
+                if selected < 4 {
+                    lane(source_low, selected, 32)
+                } else {
+                    lane(source_high, selected - 4, 32)
+                }
+            };
+            (
+                assemble(&[pick(0), pick(1), pick(2), pick(3)], 32),
+                assemble(&[pick(4), pick(5), pick(6), pick(7)], 32),
+            )
+        }
+        // vpermd ymm0,ymm0,ymm5: destination and indices alias.
+        let (before, after) = run(&[0xc4, 0xe2, 0x7d, 0x36, 0xc5]);
+        let (low, high) = expected(&before, "0", "5");
+        assert_eq!(reg(&after, "xmm0"), low);
+        assert_eq!(reg(&after, "ymm0"), high);
+        // vpermd ymm2,ymm4,ymm2: destination and source alias.
+        let (before, after) = run(&[0xc4, 0xe2, 0x5d, 0x36, 0xd2]);
+        let (low, high) = expected(&before, "4", "2");
+        assert_eq!(reg(&after, "xmm2"), low);
+        assert_eq!(reg(&after, "ymm2"), high);
     }
 
     #[test]

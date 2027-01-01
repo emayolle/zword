@@ -1077,7 +1077,9 @@ impl Machine {
             | Value::PackedFloat { bits, .. }
             | Value::PackedFloatFused { bits, .. }
             | Value::Select { bits, .. } => *bits,
-            Value::PackedFloatConvert { .. } => 128,
+            Value::PackedFloatConvert { .. }
+            | Value::PackedPermuteDwords { .. }
+            | Value::PackedShuffleBytes { .. } => 128,
             Value::MultiplyHigh { .. } => 64,
             Value::MipsDivide { .. } => 32,
             Value::Aarch64Aes { .. } => 128,
@@ -1382,6 +1384,25 @@ impl Machine {
                     _ => None,
                 }
             }
+            Value::PackedPermuteDwords { indices, low, high } => match (
+                self.value_at(indices, depth + 1)?,
+                self.value_at(low, depth + 1)?,
+                self.value_at(high, depth + 1)?,
+            ) {
+                (Some(indices), Some(low), Some(high)) => {
+                    Some(crate::ir::packed_permute_dwords(indices, low, high))
+                }
+                _ => None,
+            },
+            Value::PackedShuffleBytes { value, control } => match (
+                self.value_at(value, depth + 1)?,
+                self.value_at(control, depth + 1)?,
+            ) {
+                (Some(value), Some(control)) => {
+                    Some(crate::ir::packed_shuffle_bytes(value, control))
+                }
+                _ => None,
+            },
             Value::PackedShift {
                 op,
                 value: inner,
@@ -1505,6 +1526,22 @@ impl Machine {
             | Effect::Aarch64Bti { .. }
             | Effect::X86Lock
             | Effect::MipsDelaySlot { .. } => {}
+            Effect::WritePair {
+                first,
+                first_value,
+                second,
+                second_value,
+            } => {
+                if !matches!(first, Location::Register { .. })
+                    || !matches!(second, Location::Register { .. })
+                {
+                    return unmodeled("write pair outside registers");
+                }
+                let first_value = self.value(first_value)?;
+                let second_value = self.value(second_value)?;
+                self.stage_write(staged, index, first, first_value, false)?;
+                self.stage_write(staged, index, second, second_value, false)?;
+            }
             Effect::Write {
                 destination,
                 value,
@@ -3033,6 +3070,28 @@ fn value_op(
                     crate::ir::x86_packed_convert_pair(*op, *width, low, high)
                         .ok_or_else(|| Unmodeled("packed float convert shape".to_owned()))?,
                 ),
+                _ => None,
+            }
+        }
+        ValueOp::PackedPermuteDwords => {
+            let [(indices, _), (low, _), (high, _)] = operands else {
+                return unmodeled("packed permute dwords arity");
+            };
+            match (*indices, *low, *high) {
+                (Some(indices), Some(low), Some(high)) => {
+                    Some(crate::ir::packed_permute_dwords(indices, low, high))
+                }
+                _ => None,
+            }
+        }
+        ValueOp::PackedShuffleBytes => {
+            let [(value, _), (control, _)] = operands else {
+                return unmodeled("packed shuffle bytes arity");
+            };
+            match (*value, *control) {
+                (Some(value), Some(control)) => {
+                    Some(crate::ir::packed_shuffle_bytes(value, control))
+                }
                 _ => None,
             }
         }

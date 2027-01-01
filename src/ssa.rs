@@ -961,6 +961,119 @@ fn effect_access(
                 }
             });
         }
+        Effect::WritePair {
+            first,
+            first_value,
+            second,
+            second_value,
+        } => {
+            let (
+                Location::Register { slice: first_slice },
+                Location::Register {
+                    slice: second_slice,
+                },
+            ) = (first, second)
+            else {
+                return Err(SsaIssue::SourceSchema);
+            };
+            if first_slice.low_bit != 0
+                || second_slice.low_bit != 0
+                || first_slice.bits != first_slice.root_bits()
+                || second_slice.bits != second_slice.root_bits()
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            value_reads(
+                [first_value.as_ref(), second_value.as_ref()],
+                &mut access.reads,
+                remaining_nodes,
+            )?;
+            access.writes = Writes::Many(Box::new([
+                register(&first_slice.root),
+                register(&second_slice.root),
+            ]));
+        }
+        Effect::X86Gather {
+            base,
+            index_bits,
+            element_bits,
+            index,
+            mask,
+            destination,
+            ..
+        } => {
+            if schema_version < crate::ir::NATIVE_COVERAGE_IR_SCHEMA_VERSION
+                || !matches!(element_bits, 32)
+                || !matches!(index_bits, 32 | 64)
+                || index.is_empty()
+                || mask.is_empty()
+                || destination.is_empty()
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            for slice in index {
+                access.reads.insert(register(&slice.root));
+            }
+            for slices in [mask, destination] {
+                for slice in slices {
+                    if slice.low_bit != 0 || slice.bits != slice.root_bits() {
+                        return Err(SsaIssue::SourceSchema);
+                    }
+                    access.reads.insert(register(&slice.root));
+                }
+            }
+            if let Some(base) = base {
+                access.reads.insert(register(&base.root));
+            }
+            access.reads.insert(Variable::Memory);
+            let mut writes = Vec::new();
+            for slice in destination.iter().chain(mask.iter()) {
+                let root = register(&slice.root);
+                if writes.contains(&root) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                writes.push(root);
+            }
+            access.writes = Writes::Many(writes.into_boxed_slice());
+        }
+        Effect::X86MaskedMove {
+            store,
+            address,
+            element_bits,
+            mask,
+            data,
+        } => {
+            if schema_version < crate::ir::NATIVE_COVERAGE_IR_SCHEMA_VERSION
+                || !matches!(element_bits, 32)
+                || mask.is_empty()
+                || mask.len() != data.len()
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            address_reads(address, &mut access.reads);
+            for slices in [mask, data] {
+                for slice in slices {
+                    if slice.low_bit != 0 || slice.bits != slice.root_bits() {
+                        return Err(SsaIssue::SourceSchema);
+                    }
+                    access.reads.insert(register(&slice.root));
+                }
+            }
+            if *store {
+                access.reads.insert(Variable::Memory);
+                access.writes = Writes::One(Variable::Memory);
+            } else {
+                let mut writes = Vec::new();
+                for slice in data {
+                    let root = register(&slice.root);
+                    if writes.contains(&root) {
+                        return Err(SsaIssue::SourceSchema);
+                    }
+                    writes.push(root);
+                }
+                access.writes = Writes::Many(writes.into_boxed_slice());
+            }
+        }
         Effect::StorePair {
             address,
             first,
@@ -2010,6 +2123,12 @@ fn value_reads_each<'a>(
                     return Err(SsaIssue::SourceSchema);
                 }
                 pending.extend([low.as_ref(), high.as_ref()]);
+            }
+            Value::PackedPermuteDwords { indices, low, high } => {
+                pending.extend([indices.as_ref(), low.as_ref(), high.as_ref()]);
+            }
+            Value::PackedShuffleBytes { value, control } => {
+                pending.extend([value.as_ref(), control.as_ref()]);
             }
             Value::Select {
                 condition,

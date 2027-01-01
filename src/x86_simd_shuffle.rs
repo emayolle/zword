@@ -218,11 +218,52 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Vec<Effect>> {
                 zero_extend_upper: false,
             }
         }
-        Pextrb | Pextrw | Pextrd | Pextrq => {
+        Insertps => {
+            let destination = xmm_register(instruction, 0)?;
+            let imm = immediate(instruction, 2)?;
+            let source_lane = (imm >> 6) & 3;
+            let destination_lane = (imm >> 4) & 3;
+            let zero_mask = imm & 0xF;
+            let source = match instruction.op1_kind() {
+                OpKind::Register => {
+                    let register = xmm_register(instruction, 1)?;
+                    read(Location::Register {
+                        slice: xmm_slice(register, (source_lane * 32) as u8, 32),
+                    })
+                }
+                OpKind::Memory => read(memory(instruction, 32)?),
+                _ => return None,
+            };
+            let source = Value::Extend {
+                value: Box::new(source),
+                bits: XMM_BITS,
+                signed: false,
+            };
+            let mut terms = Vec::with_capacity(4);
+            for lane in 0..4u64 {
+                let value = if zero_mask & (1 << lane) != 0 {
+                    constant(0)
+                } else if lane == destination_lane {
+                    source.clone()
+                } else {
+                    read(Location::Register {
+                        slice: xmm_slice(destination, (lane * 32) as u8, 32),
+                    })
+                };
+                let term = if lane == 0 {
+                    value
+                } else {
+                    binary(BinaryOp::ShiftLeft, value, constant(lane * 32), XMM_BITS)
+                };
+                terms.push(term);
+            }
+            write_whole(destination, or_all(terms, XMM_BITS))
+        }
+        Pextrb | Pextrw | Pextrd | Pextrq | Extractps => {
             let lane_bits: u16 = match instruction.mnemonic() {
                 Pextrb => 8,
                 Pextrw => 16,
-                Pextrd => 32,
+                Pextrd | Extractps => 32,
                 _ => 64,
             };
             let source = xmm_register(instruction, 1)?;

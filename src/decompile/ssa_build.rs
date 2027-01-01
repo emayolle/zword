@@ -2346,6 +2346,22 @@ impl<S: Sink> Lower<'_, S> {
                     128,
                 )
             }
+            Value::PackedPermuteDwords { indices, low, high } => {
+                let indices = self.value(indices, depth)?;
+                let indices = self.fit(indices, 128)?;
+                let low = self.value(low, depth)?;
+                let low = self.fit(low, 128)?;
+                let high = self.value(high, depth)?;
+                let high = self.fit(high, 128)?;
+                self.value_op(ValueOp::PackedPermuteDwords, &[indices, low, high], 128)
+            }
+            Value::PackedShuffleBytes { value, control } => {
+                let value = self.value(value, depth)?;
+                let value = self.fit(value, 128)?;
+                let control = self.value(control, depth)?;
+                let control = self.fit(control, 128)?;
+                self.value_op(ValueOp::PackedShuffleBytes, &[value, control], 128)
+            }
         }
     }
 
@@ -3080,6 +3096,35 @@ impl<S: Sink> Lower<'_, S> {
                     }
                 }
             }
+            Effect::WritePair {
+                first,
+                first_value,
+                second,
+                second_value,
+            } => {
+                let (
+                    Location::Register { slice: first_slice },
+                    Location::Register {
+                        slice: second_slice,
+                    },
+                ) = (first, second)
+                else {
+                    return Err(Stop::Malformed);
+                };
+                if first_slice.low_bit != 0
+                    || second_slice.low_bit != 0
+                    || first_slice.bits != first_slice.root_bits()
+                    || second_slice.bits != second_slice.root_bits()
+                {
+                    return Err(Stop::Malformed);
+                }
+                // Both values read the state before either write.
+                let first_value = self.value(first_value, 0)?;
+                let second_value = self.value(second_value, 0)?;
+                self.write_slice(first_slice, first_value, false)?;
+                self.write_slice(second_slice, second_value, false)?;
+                Ok(())
+            }
             Effect::StorePair {
                 address,
                 element_bits,
@@ -3714,6 +3759,12 @@ fn value_reads<'a>(
                 }
                 pending.extend([low.as_ref(), high.as_ref()]);
             }
+            Value::PackedPermuteDwords { indices, low, high } => {
+                pending.extend([indices.as_ref(), low.as_ref(), high.as_ref()]);
+            }
+            Value::PackedShuffleBytes { value, control } => {
+                pending.extend([value.as_ref(), control.as_ref()]);
+            }
             Value::Select {
                 condition,
                 when_true,
@@ -3895,6 +3946,103 @@ fn effect_access_for(
                 writes.push(target);
             }
             writes.push(Variable::Flags);
+        }
+        Effect::WritePair {
+            first,
+            first_value,
+            second,
+            second_value,
+        } => {
+            let (
+                Location::Register { slice: first_slice },
+                Location::Register {
+                    slice: second_slice,
+                },
+            ) = (first, second)
+            else {
+                return Err(Stop::Malformed);
+            };
+            value_reads([first_value.as_ref(), second_value.as_ref()], &mut reads)?;
+            for slice in [first_slice, second_slice] {
+                let root = register(&slice.root);
+                if slice.low_bit != 0 || slice.bits != slice.root_bits() {
+                    return Err(Stop::Malformed);
+                }
+                writes.push(root);
+            }
+        }
+        Effect::X86Gather {
+            base,
+            index_bits,
+            element_bits,
+            index,
+            mask,
+            destination,
+            ..
+        } => {
+            if !matches!(element_bits, 32)
+                || !matches!(index_bits, 32 | 64)
+                || index.is_empty()
+                || mask.is_empty()
+                || destination.is_empty()
+            {
+                return Err(Stop::Malformed);
+            }
+            for slices in [index, mask, destination] {
+                for slice in slices {
+                    if slice.low_bit != 0 || slice.bits != slice.root_bits() {
+                        return Err(Stop::Malformed);
+                    }
+                    reads.insert(register(&slice.root));
+                }
+            }
+            if let Some(base) = base {
+                reads.insert(register(&base.root));
+            }
+            reads.insert(Variable::Memory);
+            let mut written = BTreeSet::new();
+            for slices in [destination, mask] {
+                for slice in slices {
+                    let root = register(&slice.root);
+                    if !written.insert(root.clone()) {
+                        return Err(Stop::Malformed);
+                    }
+                    writes.push(root);
+                }
+            }
+        }
+        Effect::X86MaskedMove {
+            store,
+            address,
+            element_bits,
+            mask,
+            data,
+        } => {
+            if !matches!(element_bits, 32) || mask.is_empty() || mask.len() != data.len() {
+                return Err(Stop::Malformed);
+            }
+            address_reads(address, &mut reads);
+            for slices in [mask, data] {
+                for slice in slices {
+                    if slice.low_bit != 0 || slice.bits != slice.root_bits() {
+                        return Err(Stop::Malformed);
+                    }
+                    reads.insert(register(&slice.root));
+                }
+            }
+            if *store {
+                reads.insert(Variable::Memory);
+                writes.push(Variable::Memory);
+            } else {
+                let mut written = BTreeSet::new();
+                for slice in data {
+                    let root = register(&slice.root);
+                    if !written.insert(root.clone()) {
+                        return Err(Stop::Malformed);
+                    }
+                    writes.push(root);
+                }
+            }
         }
         Effect::X86BitCount {
             destination,
