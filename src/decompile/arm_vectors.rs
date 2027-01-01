@@ -523,6 +523,12 @@ fn value_reads(value: &Value, stored: bool, on: &mut OnRead<'_>) {
             value_reads(low, false, on);
             value_reads(high, false, on);
         }
+        Value::PackedPermuteTwoDwords { indices, sources } => {
+            value_reads(indices, false, on);
+            for source in sources.iter() {
+                value_reads(source, false, on);
+            }
+        }
         Value::PackedShuffleBytes { value, control } => {
             value_reads(value, false, on);
             value_reads(control, false, on);

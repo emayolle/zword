@@ -270,6 +270,12 @@ impl<'a> Resolver<'a> {
                 self.observe_value(low, binding, accesses);
                 self.observe_value(high, binding, accesses);
             }
+            Value::PackedPermuteTwoDwords { indices, sources } => {
+                self.observe_value(indices, binding, accesses);
+                for source in sources.iter() {
+                    self.observe_value(source, binding, accesses);
+                }
+            }
             Value::PackedShuffleBytes { value, control } => {
                 self.observe_value(value, binding, accesses);
                 self.observe_value(control, binding, accesses);

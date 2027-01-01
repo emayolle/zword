@@ -497,6 +497,7 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
             | Value::Select { bits, .. } => *bits,
             Value::PackedFloatConvert { .. }
             | Value::PackedPermuteDwords { .. }
+            | Value::PackedPermuteTwoDwords { .. }
             | Value::PackedShuffleBytes { .. } => 128,
             Value::MultiplyHigh { .. } => 64,
             Value::X86FloatConvert { to_bits, .. } => *to_bits,
@@ -797,6 +798,16 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 let low = self.value(low)?;
                 let high = self.value(high)?;
                 crate::ir::packed_permute_dwords(indices, low, high)
+            }
+            Value::PackedPermuteTwoDwords { indices, sources } => {
+                let indices = self.value(indices)?;
+                let sources = [
+                    self.value(&sources[0])?,
+                    self.value(&sources[1])?,
+                    self.value(&sources[2])?,
+                    self.value(&sources[3])?,
+                ];
+                crate::ir::packed_permute_two_dwords(indices, &sources)
             }
             Value::PackedShuffleBytes { value, control } => {
                 let value = self.value(value)?;
@@ -1963,6 +1974,27 @@ impl<'m, 'r, 'a> Exec<'m, 'r, 'a> {
                 sf: None,
                 df: previous.df,
             },
+            FlagRule::X86KorTest => {
+                let result = (left | right) & mask(bits);
+                X86Flags {
+                    cf: Some(result == mask(bits)),
+                    pf: Some(false),
+                    af: Some(false),
+                    zf: Some(result == 0),
+                    sf: Some(false),
+                    of: Some(false),
+                    df: previous.df,
+                }
+            }
+            FlagRule::X86SignTest => X86Flags {
+                cf: Some(((!left) & right & mask(bits)) == 0),
+                pf: Some(false),
+                af: Some(false),
+                zf: Some((left & right & mask(bits)) == 0),
+                sf: Some(false),
+                of: Some(false),
+                df: previous.df,
+            },
             FlagRule::X86Rotate => {
                 let masked = right & if bits == 64 { 63 } else { 31 };
                 if masked == 0 {
@@ -2872,6 +2904,7 @@ fn value_name(value: &Value) -> &'static str {
         Value::PackedFloatFused { .. } => "packed_float_fused",
         Value::PackedFloatConvert { .. } => "packed_float_convert",
         Value::PackedPermuteDwords { .. } => "packed_permute_dwords",
+        Value::PackedPermuteTwoDwords { .. } => "packed_permute_two_dwords",
         Value::PackedShuffleBytes { .. } => "packed_shuffle_bytes",
         Value::Aarch64Aes { .. } => "aarch64_aes",
         Value::Aarch64Intrinsic { .. } => "aarch64_intrinsic",

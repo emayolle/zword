@@ -688,6 +688,27 @@ impl Machine {
                 of: self.flags.of,
                 df: self.flags.df,
             },
+            FlagRule::X86KorTest => {
+                let result = (left | right) & mask(bits);
+                Flags {
+                    cf: Some(result == mask(bits)),
+                    pf: Some(false),
+                    af: Some(false),
+                    zf: Some(result == 0),
+                    sf: Some(false),
+                    of: Some(false),
+                    df: self.flags.df,
+                }
+            }
+            FlagRule::X86SignTest => Flags {
+                cf: Some(((!left) & right & mask(bits)) == 0),
+                pf: Some(false),
+                af: Some(false),
+                zf: Some((left & right & mask(bits)) == 0),
+                sf: Some(false),
+                of: Some(false),
+                df: self.flags.df,
+            },
             other => panic!("flag rule is not evaluated: {other:?}"),
         }
     }

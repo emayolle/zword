@@ -379,6 +379,27 @@ pub fn flags(
             }
         }
         FlagRule::X86Undefined => FlagsValue::default(),
+        FlagRule::X86KorTest => {
+            let result = (left | right) & all;
+            FlagsValue {
+                cf: Some(result == all),
+                zf: Some(result == 0),
+                of: Some(false),
+                sf: Some(false),
+                pf: Some(false),
+                af: Some(false),
+                ..FlagsValue::default()
+            }
+        }
+        FlagRule::X86SignTest => FlagsValue {
+            cf: Some(((!left) & right & all) == 0),
+            zf: Some((left & right & all) == 0),
+            of: Some(false),
+            sf: Some(false),
+            pf: Some(false),
+            af: Some(false),
+            ..FlagsValue::default()
+        },
         FlagRule::X86Rotate => {
             let count = right & count_mask;
             let preserved = FlagsValue {
@@ -1079,6 +1100,7 @@ impl Machine {
             | Value::Select { bits, .. } => *bits,
             Value::PackedFloatConvert { .. }
             | Value::PackedPermuteDwords { .. }
+            | Value::PackedPermuteTwoDwords { .. }
             | Value::PackedShuffleBytes { .. } => 128,
             Value::MultiplyHigh { .. } => 64,
             Value::MipsDivide { .. } => 32,
@@ -1391,6 +1413,18 @@ impl Machine {
             ) {
                 (Some(indices), Some(low), Some(high)) => {
                     Some(crate::ir::packed_permute_dwords(indices, low, high))
+                }
+                _ => None,
+            },
+            Value::PackedPermuteTwoDwords { indices, sources } => match (
+                self.value_at(indices, depth + 1)?,
+                self.value_at(&sources[0], depth + 1)?,
+                self.value_at(&sources[1], depth + 1)?,
+                self.value_at(&sources[2], depth + 1)?,
+                self.value_at(&sources[3], depth + 1)?,
+            ) {
+                (Some(indices), Some(a), Some(b), Some(c), Some(d)) => {
+                    Some(crate::ir::packed_permute_two_dwords(indices, &[a, b, c, d]))
                 }
                 _ => None,
             },
@@ -3080,6 +3114,17 @@ fn value_op(
             match (*indices, *low, *high) {
                 (Some(indices), Some(low), Some(high)) => {
                     Some(crate::ir::packed_permute_dwords(indices, low, high))
+                }
+                _ => None,
+            }
+        }
+        ValueOp::PackedPermuteTwoDwords => {
+            let [(indices, _), (a, _), (b, _), (c, _), (d, _)] = operands else {
+                return unmodeled("packed permute two dwords arity");
+            };
+            match (*indices, *a, *b, *c, *d) {
+                (Some(indices), Some(a), Some(b), Some(c), Some(d)) => {
+                    Some(crate::ir::packed_permute_two_dwords(indices, &[a, b, c, d]))
                 }
                 _ => None,
             }

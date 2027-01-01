@@ -969,6 +969,7 @@ fn render_instructions(
                 }
                 Effect::X86Gather { .. } => "observe_effect(x86_gather());".to_owned(),
                 Effect::X86MaskedMove { .. } => "observe_effect(x86_masked_move());".to_owned(),
+                Effect::X86Scatter { .. } => "observe_effect(x86_scatter());".to_owned(),
                 Effect::WritePair {
                     first_value,
                     second_value,
@@ -1111,6 +1112,8 @@ fn render_instructions(
                         FlagRule::X86AddCarry => "x86_adc_flags",
                         FlagRule::X86SubtractBorrow => "x86_sbb_flags",
                         FlagRule::X86Logic => "x86_logic_flags",
+                        FlagRule::X86KorTest => "x86_kortest_flags",
+                        FlagRule::X86SignTest => "x86_signtest_flags",
                         FlagRule::X86Increment => "x86_inc_flags",
                         FlagRule::X86Decrement => "x86_dec_flags",
                         FlagRule::X86Shift => "x86_shift_flags",
@@ -2470,6 +2473,14 @@ impl Expression<'_> {
                 let low = self.value(low);
                 let high = self.value(high);
                 format!("packed_permute_dwords({indices}, {low}, {high})")
+            }
+            Value::PackedPermuteTwoDwords { indices, sources } => {
+                let indices = self.value(indices);
+                let a = self.value(&sources[0]);
+                let b = self.value(&sources[1]);
+                let c = self.value(&sources[2]);
+                let d = self.value(&sources[3]);
+                format!("packed_permute_two_dwords({indices}, {a}, {b}, {c}, {d})")
             }
             Value::PackedShuffleBytes { value, control } => {
                 let value = self.value(value);

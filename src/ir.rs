@@ -1580,6 +1580,13 @@ pub enum Value {
         low: Box<Value>,
         high: Box<Value>,
     },
+    /// Permute across sixteen 32-bit lanes from four 128-bit source halves:
+    /// each four-bit index selects one source half and dword lane
+    /// (VPERMI2D/VPERMT2D).
+    PackedPermuteTwoDwords {
+        indices: Box<Value>,
+        sources: Box<[Value; 4]>,
+    },
     /// Shuffle the 16 bytes of `value` under the byte-wise `control` mask
     /// (VPSHUFB): bit 7 of a control byte clears its output byte and bits
     /// 3:0 select a source byte.
@@ -2065,6 +2072,18 @@ pub(crate) fn packed_permute_dwords(indices: u128, low: u128, high: u128) -> u12
     result
 }
 
+/// Evaluate a `Value::PackedPermuteTwoDwords`.
+pub(crate) fn packed_permute_two_dwords(indices: u128, sources: &[u128; 4]) -> u128 {
+    let mut result = 0u128;
+    for lane in 0..4u32 {
+        let index = ((indices >> (lane * 32)) as u32) & 15;
+        let source = &sources[(index / 4) as usize];
+        let value = (source >> ((index % 4) * 32)) as u32;
+        result |= u128::from(value) << (lane * 32);
+    }
+    result
+}
+
 /// Evaluate a `Value::PackedShuffleBytes`.
 pub(crate) fn packed_shuffle_bytes(value: u128, control: u128) -> u128 {
     let mut result = 0u128;
@@ -2219,6 +2238,13 @@ pub enum FlagRule {
     /// SAHF: the 8-bit left operand is AH (right is zero). SF, ZF, AF, PF
     /// and CF load from its bits 7, 6, 4, 2 and 0. OF is preserved.
     X86StoreAh,
+    /// KORTEST: CF is set when the bitwise OR of the operands is all ones in
+    /// their width, ZF when it is zero; SF, OF, AF and PF clear.
+    X86KorTest,
+    /// VTESTPS/VTESTPD: operands are bit sets of lane sign bits. ZF is set
+    /// when no lane sign bit is set in both, CF when every right set bit is
+    /// also set in the left operand; SF, OF, AF and PF clear.
+    X86SignTest,
     /// A 32-bit ARM32 shift of the left operand by the right operand, as
     /// `op` (`ShiftLeft`, `ShiftRight` or `ShiftArithmeticRight`) gives
     /// it: N and Z from the result, V preserved, and C the last bit shifted
@@ -3793,15 +3819,29 @@ pub enum Effect {
         element_bits: u16,
         index: Box<[RegisterSlice]>,
         mask: Box<[RegisterSlice]>,
+        opmask: Option<Box<RegisterSlice>>,
         destination: Box<[RegisterSlice]>,
     },
-    /// AVX2 VMASKMOVPS load or store: each 32-bit lane transfers only when
-    /// its mask sign bit is set.
+    /// AVX-512 scatter: store each element selected by an opmask register.
+    X86Scatter {
+        base: Option<RegisterSlice>,
+        displacement: i64,
+        scale: u8,
+        index_bits: u16,
+        element_bits: u16,
+        index: Box<[RegisterSlice]>,
+        mask: Box<RegisterSlice>,
+        data: Box<[RegisterSlice]>,
+    },
+    /// AVX2 VMASKMOVPS or EVEX masked move: each element transfers only when
+    /// its mask bit is set.
     X86MaskedMove {
         store: bool,
         address: EffectiveAddress,
         element_bits: u16,
         mask: Box<[RegisterSlice]>,
+        opmask: Option<Box<RegisterSlice>>,
+        zeroing: bool,
         data: Box<[RegisterSlice]>,
     },
     /// Transfer two consecutive elements into one resulting memory state.

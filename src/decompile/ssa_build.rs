@@ -2355,6 +2355,19 @@ impl<S: Sink> Lower<'_, S> {
                 let high = self.fit(high, 128)?;
                 self.value_op(ValueOp::PackedPermuteDwords, &[indices, low, high], 128)
             }
+            Value::PackedPermuteTwoDwords { indices, sources } => {
+                let indices = self.value(indices, depth)?;
+                let indices = self.fit(indices, 128)?;
+                let a = self.value(&sources[0], depth)?;
+                let a = self.fit(a, 128)?;
+                let b = self.value(&sources[1], depth)?;
+                let b = self.fit(b, 128)?;
+                let c = self.value(&sources[2], depth)?;
+                let c = self.fit(c, 128)?;
+                let d = self.value(&sources[3], depth)?;
+                let d = self.fit(d, 128)?;
+                self.value_op(ValueOp::PackedPermuteTwoDwords, &[indices, a, b, c, d], 128)
+            }
             Value::PackedShuffleBytes { value, control } => {
                 let value = self.value(value, depth)?;
                 let value = self.fit(value, 128)?;
@@ -3762,6 +3775,10 @@ fn value_reads<'a>(
             Value::PackedPermuteDwords { indices, low, high } => {
                 pending.extend([indices.as_ref(), low.as_ref(), high.as_ref()]);
             }
+            Value::PackedPermuteTwoDwords { indices, sources } => {
+                pending.push(indices);
+                pending.extend(sources.iter());
+            }
             Value::PackedShuffleBytes { value, control } => {
                 pending.extend([value.as_ref(), control.as_ref()]);
             }
@@ -3977,14 +3994,15 @@ fn effect_access_for(
             element_bits,
             index,
             mask,
+            opmask,
             destination,
             ..
         } => {
             if !matches!(element_bits, 32)
                 || !matches!(index_bits, 32 | 64)
                 || index.is_empty()
-                || mask.is_empty()
                 || destination.is_empty()
+                || (mask.is_empty() && opmask.is_none())
             {
                 return Err(Stop::Malformed);
             }
@@ -3999,6 +4017,9 @@ fn effect_access_for(
             if let Some(base) = base {
                 reads.insert(register(&base.root));
             }
+            if let Some(opmask) = opmask {
+                reads.insert(register(&opmask.root));
+            }
             reads.insert(Variable::Memory);
             let mut written = BTreeSet::new();
             for slices in [destination, mask] {
@@ -4010,19 +4031,31 @@ fn effect_access_for(
                     writes.push(root);
                 }
             }
+            if let Some(opmask) = opmask {
+                let root = register(&opmask.root);
+                if !written.insert(root.clone()) {
+                    return Err(Stop::Malformed);
+                }
+                writes.push(root);
+            }
         }
-        Effect::X86MaskedMove {
-            store,
-            address,
+        Effect::X86Scatter {
+            base,
+            index_bits,
             element_bits,
+            index,
             mask,
             data,
+            ..
         } => {
-            if !matches!(element_bits, 32) || mask.is_empty() || mask.len() != data.len() {
+            if !matches!(element_bits, 32)
+                || !matches!(index_bits, 32 | 64)
+                || index.is_empty()
+                || data.is_empty()
+            {
                 return Err(Stop::Malformed);
             }
-            address_reads(address, &mut reads);
-            for slices in [mask, data] {
+            for slices in [index, data] {
                 for slice in slices {
                     if slice.low_bit != 0 || slice.bits != slice.root_bits() {
                         return Err(Stop::Malformed);
@@ -4030,12 +4063,50 @@ fn effect_access_for(
                     reads.insert(register(&slice.root));
                 }
             }
+            reads.insert(register(&mask.root));
+            if let Some(base) = base {
+                reads.insert(register(&base.root));
+            }
+            reads.insert(Variable::Memory);
+            writes.push(Variable::Memory);
+            writes.push(register(&mask.root));
+        }
+        Effect::X86MaskedMove {
+            store,
+            address,
+            element_bits,
+            mask,
+            opmask,
+            zeroing,
+            data,
+        } => {
+            if !matches!(element_bits, 8 | 16 | 32 | 64)
+                || data.is_empty()
+                || (opmask.is_none() && (mask.is_empty() || mask.len() != data.len()))
+            {
+                return Err(Stop::Malformed);
+            }
+            address_reads(address, &mut reads);
+            for slice in mask.iter().chain(data.iter()) {
+                if slice.low_bit != 0 || slice.bits != slice.root_bits() {
+                    return Err(Stop::Malformed);
+                }
+                reads.insert(register(&slice.root));
+            }
+            if let Some(opmask) = opmask {
+                reads.insert(register(&opmask.root));
+            }
             if *store {
                 reads.insert(Variable::Memory);
                 writes.push(Variable::Memory);
             } else {
+                if !*zeroing {
+                    for slice in data.iter() {
+                        reads.insert(register(&slice.root));
+                    }
+                }
                 let mut written = BTreeSet::new();
-                for slice in data {
+                for slice in data.iter() {
                     let root = register(&slice.root);
                     if !written.insert(root.clone()) {
                         return Err(Stop::Malformed);

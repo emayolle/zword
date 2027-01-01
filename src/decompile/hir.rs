@@ -573,6 +573,8 @@ pub enum ValueOp {
     PackedFloatConvert { op: X86FloatOp, bits: u16 },
     /// `Value::PackedPermuteDwords`: arguments are indices, low and high.
     PackedPermuteDwords,
+    /// `Value::PackedPermuteTwoDwords`: arguments are indices and four sources.
+    PackedPermuteTwoDwords,
     /// `Value::PackedShuffleBytes`: arguments are value and control.
     PackedShuffleBytes,
     /// Exactly 128 bits. Arguments are the old state and any round key.

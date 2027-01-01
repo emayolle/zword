@@ -22,14 +22,31 @@ pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>
     ) {
         return None;
     }
-    // EVEX masking changes which lanes are written; leave it opaque.
-    if instruction.encoding() == EncodingKind::EVEX && instruction.has_op_mask() {
-        return None;
-    }
     use Mnemonic::*;
+    if instruction.encoding() == EncodingKind::EVEX && instruction.has_op_mask() {
+        return match instruction.mnemonic() {
+            Vmovaps | Vmovupd | Vmovapd | Vmovups | Vmovdqa | Vmovdqu | Vmovdqu8 | Vmovdqu16
+            | Vmovdqu32 | Vmovdqu64 => masked_move_vector(instruction),
+            Vcmpps | Vcmppd => compare_float_to_mask(instruction),
+            Vpcmpeqd | Vpcmpgtd => pcmp_dispatch(
+                instruction,
+                if instruction.mnemonic() == Vpcmpeqd {
+                    PackedBinaryOp::CompareEqual
+                } else {
+                    PackedBinaryOp::CompareGreaterSigned
+                },
+            ),
+            Vgatherdps | Vpgatherdd => gather_load(instruction, 32),
+            Vgatherqps => gather_load(instruction, 64),
+            Vscatterdps => scatter(instruction, 32),
+            Vscatterqps => scatter(instruction, 64),
+            _ => None,
+        };
+    }
     match instruction.mnemonic() {
         // Data movement.
-        Vmovaps | Vmovupd | Vmovdqa | Vmovdqu | Vmovups => move_vector(instruction),
+        Vmovaps | Vmovupd | Vmovdqa | Vmovdqu | Vmovups | Vmovdqu8 | Vmovdqu16 | Vmovdqu32
+        | Vmovdqu64 => move_vector(instruction),
         Vmovsd => scalar_move(instruction, 64, false),
         Vmovss => scalar_move(instruction, 32, false),
         Vmovd => scalar_move(instruction, 32, true),
@@ -39,12 +56,12 @@ pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>
         Vzeroupper => Some((LiftStatus::Exact, clear_upper_roots())),
         Vzeroall => Some((LiftStatus::Exact, clear_all_roots())),
         // Packed logic.
-        Vxorps | Vxorpd | Vpxor => packed_logic(instruction, BinaryOp::Xor),
+        Vxorps | Vxorpd | Vpxor | Vpxord | Vpxorq => packed_logic(instruction, BinaryOp::Xor),
         Vandps | Vandpd | Vpand => packed_logic(instruction, BinaryOp::And),
         Vorps | Vorpd | Vpor => packed_logic(instruction, BinaryOp::Or),
         Vandnps => packed_andnot(instruction),
-        Vpcmpeqd => packed_integer_compare(instruction, PackedBinaryOp::CompareEqual, 32),
-        Vpcmpgtd => packed_integer_compare(instruction, PackedBinaryOp::CompareGreaterSigned, 32),
+        Vpcmpeqd => pcmp_dispatch(instruction, PackedBinaryOp::CompareEqual),
+        Vpcmpgtd => pcmp_dispatch(instruction, PackedBinaryOp::CompareGreaterSigned),
         // Packed floating-point arithmetic (ps = 32-bit lanes, pd = 64-bit).
         Vaddps | Vaddpd => packed_float(instruction, PackedFloatOp::Add),
         Vsubps | Vsubpd => packed_float(instruction, PackedFloatOp::Subtract),
@@ -126,10 +143,24 @@ pub(super) fn lift(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>
         Vpsllw => packed_shift_left(instruction, 16),
         Vpsllq => packed_shift_left(instruction, 64),
         Vpermd => permd(instruction),
+        Vpermi2d => permute_two_dwords(instruction, false),
+        Vpermt2d => permute_two_dwords(instruction, true),
         Vpshufb => shuffle_bytes(instruction),
+        Vshufi64x2 => shufi64x2(instruction),
         Vgatherdps | Vpgatherdd => gather_load(instruction, 32),
         Vgatherqps => gather_load(instruction, 64),
         Vmaskmovps => masked_move(instruction, 32),
+        Vscatterdps => scatter(instruction, 32),
+        Vscatterqps => scatter(instruction, 64),
+        Vtestps | Vtestpd => vtest(instruction),
+        Kmovq => k_movq(instruction),
+        Kmovd => k_movd(instruction),
+        Kxnorw => k_logic(instruction, 16, KLogic::Xnor),
+        Korb => k_logic(instruction, 8, KLogic::Or),
+        Kortestb => k_test(instruction, 8),
+        Kortestw => k_test(instruction, 16),
+        Kshiftrb => k_shift_right(instruction, 8),
+        Kshiftrw => k_shift_right(instruction, 16),
         // Insert or extract a 128-bit chunk of a 256-bit vector.
         Vinsertf128 | Vinserti128 | Vinsertf32x4 | Vinsertf64x2 | Vinserti32x4 | Vinserti64x2 => {
             insert128(instruction)
@@ -259,6 +290,7 @@ enum VectorOperand {
     Memory {
         address: EffectiveAddress,
         bits: u16,
+        broadcast: Option<u16>,
     },
 }
 
@@ -277,13 +309,25 @@ impl VectorOperand {
                 })
             }
             OpKind::Memory => {
-                let bits = memory_bits(instruction, index)?;
-                if expected.is_some_and(|expected| expected != bits) {
+                let memory_bits = memory_bits(instruction, index)?;
+                if instruction.is_broadcast() {
+                    let bits = expected?;
+                    if bits <= memory_bits {
+                        return None;
+                    }
+                    return Some(Self::Memory {
+                        address: effective_address_with_absolute(instruction, true)?,
+                        bits,
+                        broadcast: Some(memory_bits),
+                    });
+                }
+                if expected.is_some_and(|expected| expected != memory_bits) {
                     return None;
                 }
                 Some(Self::Memory {
                     address: effective_address_with_absolute(instruction, true)?,
-                    bits,
+                    bits: memory_bits,
+                    broadcast: None,
                 })
             }
             _ => None,
@@ -318,10 +362,31 @@ impl VectorOperand {
                     },
                 }))
             }
-            Self::Memory { address, .. } => Some(read(Location::Memory {
-                address: offset_address(address.clone(), offset)?,
-                bits,
-            })),
+            Self::Memory {
+                address, broadcast, ..
+            } => {
+                if let Some(lane_bits) = broadcast {
+                    if bits < *lane_bits || bits % lane_bits != 0 {
+                        return None;
+                    }
+                    let lane = read(Location::Memory {
+                        address: address.clone(),
+                        bits: *lane_bits,
+                    });
+                    if bits == *lane_bits {
+                        return Some(lane);
+                    }
+                    return Some(Value::RepeatLane {
+                        value: Box::new(lane),
+                        bits,
+                        lane_bits: *lane_bits,
+                    });
+                }
+                Some(read(Location::Memory {
+                    address: offset_address(address.clone(), offset)?,
+                    bits,
+                }))
+            }
         }
     }
 
@@ -681,7 +746,13 @@ fn packed_float(instruction: &Instruction, op: PackedFloatOp) -> Option<(LiftSta
 }
 
 fn packed_float_compare(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
-    if instruction.op_count() != 4 || instruction.op0_kind() != OpKind::Register {
+    if instruction.op_count() < 3 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    if is_mask_register(instruction.op0_register()) {
+        return compare_float_to_mask(instruction);
+    }
+    if instruction.op_count() != 4 {
         return None;
     }
     let destination = instruction.op0_register();
@@ -901,8 +972,21 @@ fn broadcast(instruction: &Instruction, lane_bits: u8) -> Option<(LiftStatus, Ve
     let destination = instruction.op0_register();
     let number = destination.number();
     let width = register_bits(destination)?;
-    let source = VectorOperand::from_operand(instruction, 1, None)?;
-    let lane = source.read_bits(0, lane_bits.into())?;
+    let lane = match instruction.op_kind(1) {
+        OpKind::Register if !instruction.op1_register().is_vector_register() => {
+            let slice = register_slice_for(instruction, instruction.op1_register())?;
+            let slice = RegisterSlice {
+                root: slice.root,
+                low_bit: 0,
+                bits: lane_bits,
+            };
+            read(Location::Register { slice })
+        }
+        _ => {
+            let source = VectorOperand::from_operand(instruction, 1, None)?;
+            source.read_bits(0, lane_bits.into())?
+        }
+    };
     let halves = width / HALF_BITS;
     let mut effects = Vec::with_capacity(usize::from(halves) + 1);
     for half in 0..halves {
@@ -1674,21 +1758,14 @@ fn register_roots(register: Register) -> Option<Vec<RegisterSlice>> {
 
 /// VGATHERDPS/VGATHERQPS/VPGATHERDD.
 fn gather_load(instruction: &Instruction, index_bits: u16) -> Option<(LiftStatus, Vec<Effect>)> {
-    if instruction.op_count() != 3
-        || instruction.op0_kind() != OpKind::Register
+    if instruction.op0_kind() != OpKind::Register
         || instruction.op1_kind() != OpKind::Memory
-        || instruction.op2_kind() != OpKind::Register
         || !instruction.is_vsib()
     {
         return None;
     }
     let destination = instruction.op0_register();
-    let mask = instruction.op2_register();
     let destination_width = register_bits(destination)?;
-    let mask_width = register_bits(mask)?;
-    if destination_width != mask_width {
-        return None;
-    }
     let element_bits = 32u16;
     let elements = destination_width / element_bits;
     let index_register = instruction.memory_index();
@@ -1696,6 +1773,28 @@ fn gather_load(instruction: &Instruction, index_bits: u16) -> Option<(LiftStatus
     if index_width != elements * index_bits {
         return None;
     }
+    let (mask, opmask) = if instruction.op_count() == 3
+        && instruction.op2_kind() == OpKind::Register
+        && instruction.encoding() != EncodingKind::EVEX
+    {
+        let mask = instruction.op2_register();
+        if register_bits(mask)? != destination_width {
+            return None;
+        }
+        (register_roots(mask)?, None)
+    } else if instruction.op_count() == 2
+        && instruction.encoding() == EncodingKind::EVEX
+        && instruction.has_op_mask()
+    {
+        let mask = instruction.op_mask();
+        if mask == Register::K0 {
+            return None;
+        }
+        let slice = mask_register(mask)?;
+        (Vec::new(), Some(Box::new(slice)))
+    } else {
+        return None;
+    };
     let base = match instruction.memory_base() {
         Register::None => None,
         register => Some(register_slice_for(instruction, register)?),
@@ -1713,8 +1812,54 @@ fn gather_load(instruction: &Instruction, index_bits: u16) -> Option<(LiftStatus
             index_bits,
             element_bits,
             index: register_roots(index_register)?.into_boxed_slice(),
-            mask: register_roots(mask)?.into_boxed_slice(),
+            mask: mask.into_boxed_slice(),
+            opmask,
             destination: register_roots(destination)?.into_boxed_slice(),
+        }],
+    ))
+}
+
+/// AVX-512 VSCATTERDPS/VSCATTERQPS.
+fn scatter(instruction: &Instruction, index_bits: u16) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 2
+        || instruction.op0_kind() != OpKind::Memory
+        || instruction.op1_kind() != OpKind::Register
+        || !instruction.is_vsib()
+        || !instruction.has_op_mask()
+    {
+        return None;
+    }
+    let mask = instruction.op_mask();
+    if mask == Register::K0 {
+        return None;
+    }
+    let data = instruction.op1_register();
+    let data_width = register_bits(data)?;
+    let element_bits = 32u16;
+    let elements = data_width / element_bits;
+    let index_register = instruction.memory_index();
+    if register_bits(index_register)? != elements * index_bits {
+        return None;
+    }
+    let base = match instruction.memory_base() {
+        Register::None => None,
+        register => Some(register_slice_for(instruction, register)?),
+    };
+    let scale = u8::try_from(instruction.memory_index_scale()).ok()?;
+    if !matches!(scale, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::X86Scatter {
+            base,
+            displacement: instruction.memory_displacement64() as i64,
+            scale,
+            index_bits,
+            element_bits,
+            index: register_roots(index_register)?.into_boxed_slice(),
+            mask: Box::new(mask_register(mask)?),
+            data: register_roots(data)?.into_boxed_slice(),
         }],
     ))
 }
@@ -1749,7 +1894,685 @@ fn masked_move(instruction: &Instruction, element_bits: u16) -> Option<(LiftStat
             address,
             element_bits,
             mask: register_roots(mask)?.into_boxed_slice(),
+            opmask: None,
+            zeroing: !store,
             data: register_roots(data_register)?.into_boxed_slice(),
+        }],
+    ))
+}
+
+fn is_mask_register(register: Register) -> bool {
+    matches!(
+        register,
+        Register::K0
+            | Register::K1
+            | Register::K2
+            | Register::K3
+            | Register::K4
+            | Register::K5
+            | Register::K6
+            | Register::K7
+    )
+}
+
+fn mask_register(register: Register) -> Option<RegisterSlice> {
+    let number = match register {
+        Register::K0 => 0,
+        Register::K1 => 1,
+        Register::K2 => 2,
+        Register::K3 => 3,
+        Register::K4 => 4,
+        Register::K5 => 5,
+        Register::K6 => 6,
+        Register::K7 => 7,
+        _ => return None,
+    };
+    Some(RegisterSlice {
+        root: format!("k{number}").into(),
+        low_bit: 0,
+        bits: 64,
+    })
+}
+
+fn opmask_slice(instruction: &Instruction) -> Option<Option<RegisterSlice>> {
+    if instruction.encoding() != EncodingKind::EVEX || !instruction.has_op_mask() {
+        return Some(None);
+    }
+    let register = instruction.op_mask();
+    if register == Register::K0 {
+        return Some(None);
+    }
+    Some(Some(mask_register(register)?))
+}
+
+fn mask_bit_value(mask: &RegisterSlice, bit: u16) -> Option<Value> {
+    if u32::from(mask.low_bit) + u32::from(bit) >= 64 {
+        return None;
+    }
+    Some(Value::Extend {
+        value: Box::new(read(Location::Register {
+            slice: RegisterSlice {
+                root: mask.root.clone(),
+                low_bit: mask.low_bit + bit as u8,
+                bits: 1,
+            },
+        })),
+        bits: 64,
+        signed: false,
+    })
+}
+
+fn all_ones_128() -> Value {
+    let one = constant(1);
+    let high = binary(BinaryOp::ShiftLeft, one.clone(), constant(64), HALF_BITS);
+    binary(BinaryOp::Subtract, high, one, HALF_BITS)
+}
+
+fn extract_half_lane(value: &Value, offset: u16, lane_bits: u16) -> Value {
+    let shifted = if offset == 0 {
+        value.clone()
+    } else {
+        binary(
+            BinaryOp::ShiftRight,
+            value.clone(),
+            constant(u64::from(offset)),
+            HALF_BITS,
+        )
+    };
+    binary(BinaryOp::And, shifted, lane_mask(lane_bits), HALF_BITS)
+}
+
+fn mask_lanes(
+    value: &Value,
+    old: Option<&Value>,
+    mask: &RegisterSlice,
+    lane_bits: u16,
+    base_lane: u16,
+    zeroing: bool,
+) -> Option<Value> {
+    if !matches!(lane_bits, 8 | 16 | 32 | 64) || HALF_BITS % lane_bits != 0 {
+        return None;
+    }
+    let lanes = HALF_BITS / lane_bits;
+    let all_ones = all_ones_128();
+    let mut terms = Vec::with_capacity(usize::from(lanes));
+    for lane in 0..lanes {
+        let offset = lane * lane_bits;
+        let lane_value = extract_half_lane(value, offset, lane_bits);
+        let kbit = mask_bit_value(mask, base_lane + lane)?;
+        let keep = binary(
+            BinaryOp::Subtract,
+            Value::Constant {
+                value: 0,
+                bits: HALF_BITS,
+            },
+            kbit,
+            HALF_BITS,
+        );
+        let selected = if zeroing {
+            binary(BinaryOp::And, lane_value, keep, HALF_BITS)
+        } else {
+            let old = old?;
+            let old_lane = extract_half_lane(old, offset, lane_bits);
+            let cleared = binary(BinaryOp::Xor, keep.clone(), all_ones.clone(), HALF_BITS);
+            let kept = binary(BinaryOp::And, lane_value, keep, HALF_BITS);
+            let preserved = binary(BinaryOp::And, old_lane, cleared, HALF_BITS);
+            binary(BinaryOp::Or, kept, preserved, HALF_BITS)
+        };
+        let term = if offset == 0 {
+            selected
+        } else {
+            binary(
+                BinaryOp::ShiftLeft,
+                selected,
+                constant(u64::from(offset)),
+                HALF_BITS,
+            )
+        };
+        terms.push(term);
+    }
+    Some(or_all(terms))
+}
+
+fn masked_move_vector(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 2 {
+        return None;
+    }
+    let mask = match opmask_slice(instruction)? {
+        Some(mask) => mask,
+        None => return move_vector(instruction),
+    };
+    let zeroing = instruction.zeroing_masking();
+    let element_bits: u16 = match instruction.mnemonic() {
+        Mnemonic::Vmovaps | Mnemonic::Vmovups | Mnemonic::Vmovdqu32 => 32,
+        Mnemonic::Vmovapd | Mnemonic::Vmovupd | Mnemonic::Vmovdqu64 => 64,
+        Mnemonic::Vmovdqu8 => 8,
+        Mnemonic::Vmovdqu16 => 16,
+        _ => return None,
+    };
+    if instruction.op0_kind() == OpKind::Memory {
+        if instruction.op1_kind() != OpKind::Register {
+            return None;
+        }
+        let source = instruction.op1_register();
+        register_bits(source)?;
+        let address = effective_address_with_absolute(instruction, true)?;
+        return Some((
+            LiftStatus::Exact,
+            vec![Effect::X86MaskedMove {
+                store: true,
+                address,
+                element_bits,
+                mask: Box::new([]),
+                opmask: Some(Box::new(mask)),
+                zeroing: false,
+                data: register_roots(source)?.into_boxed_slice(),
+            }],
+        ));
+    }
+    if instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    let width = register_bits(destination)?;
+    let number = destination.number();
+    if instruction.op1_kind() == OpKind::Memory {
+        let address = effective_address_with_absolute(instruction, true)?;
+        let mut effects = vec![Effect::X86MaskedMove {
+            store: false,
+            address,
+            element_bits,
+            mask: Box::new([]),
+            opmask: Some(Box::new(mask)),
+            zeroing,
+            data: register_roots(destination)?.into_boxed_slice(),
+        }];
+        if width == HALF_BITS {
+            effects.push(zero_high(number));
+        }
+        return Some((LiftStatus::Exact, effects));
+    }
+    if instruction.op1_kind() != OpKind::Register {
+        return None;
+    }
+    let source = instruction.op1_register();
+    if register_bits(source)? != width {
+        return None;
+    }
+    let source = VectorOperand::Register {
+        number: source.number(),
+        bits: width,
+    };
+    let halves = width / HALF_BITS;
+    let lanes_per_half = HALF_BITS / element_bits;
+    let mut values = Vec::with_capacity(usize::from(halves));
+    for half in 0..halves {
+        let value = source.read_bits(half * HALF_BITS, HALF_BITS)?;
+        let old = if zeroing {
+            None
+        } else {
+            Some(whole_read(number, half as usize))
+        };
+        values.push(mask_lanes(
+            &value,
+            old.as_ref(),
+            &mask,
+            element_bits,
+            u16::from(half) * lanes_per_half,
+            zeroing,
+        )?);
+    }
+    let effects = write_halves(number, width, values)?;
+    Some((LiftStatus::Exact, effects))
+}
+
+fn compare_float_to_mask(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 4 {
+        return None;
+    }
+    let imm = immediate(instruction, 3)? as u8;
+    let op = match imm {
+        0x00 => PackedFloatOp::Equal,
+        0x01 => PackedFloatOp::Less,
+        0x02 => PackedFloatOp::LessEqual,
+        0x03 => PackedFloatOp::Unordered,
+        0x04 => PackedFloatOp::NotEqual,
+        0x05 => PackedFloatOp::NotLess,
+        0x06 => PackedFloatOp::NotLessEqual,
+        0x07 => PackedFloatOp::Ordered,
+        0x0c => PackedFloatOp::NotEqualOrdered,
+        _ => return None,
+    };
+    let element_bits = if instruction.mnemonic() == Mnemonic::Vcmpps {
+        32
+    } else {
+        64
+    };
+    mask_compare(instruction, element_bits, Some(op), None)
+}
+
+fn pcmp_dispatch(
+    instruction: &Instruction,
+    op: PackedBinaryOp,
+) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op0_kind() == OpKind::Register && is_mask_register(instruction.op0_register()) {
+        return mask_compare(instruction, 32, None, Some(op));
+    }
+    packed_integer_compare(instruction, op, 32)
+}
+
+fn mask_compare(
+    instruction: &Instruction,
+    element_bits: u16,
+    float_op: Option<PackedFloatOp>,
+    integer_op: Option<PackedBinaryOp>,
+) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op0_kind() != OpKind::Register || instruction.op1_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = mask_register(instruction.op0_register())?;
+    let source = instruction.op1_register();
+    let width = register_bits(source)?;
+    let left = VectorOperand::from_operand(instruction, 1, Some(width))?;
+    let right = VectorOperand::from_operand(instruction, 2, Some(width))?;
+    let opmask = opmask_slice(instruction)?;
+    let zeroing = opmask.is_some() && instruction.zeroing_masking();
+    let lanes = width / element_bits;
+    let mut terms = Vec::with_capacity(usize::from(lanes));
+    for lane in 0..lanes {
+        let offset = lane * element_bits;
+        let left_lane = left.read_bits(offset, element_bits)?;
+        let right_lane = right.read_bits(offset, element_bits)?;
+        let result = if let Some(op) = float_op {
+            Value::PackedFloat {
+                op,
+                left: Box::new(left_lane),
+                right: Box::new(right_lane),
+                bits: element_bits,
+                lane_bits: element_bits,
+            }
+        } else {
+            Value::PackedBinary {
+                op: integer_op?,
+                left: Box::new(left_lane),
+                right: Box::new(right_lane),
+                bits: 64,
+                lane_bits: 32,
+            }
+        };
+        let shift = u64::from(if float_op.is_some() {
+            element_bits - 1
+        } else {
+            31
+        });
+        let mut bit = binary(
+            BinaryOp::ShiftRight,
+            result,
+            Value::Constant {
+                value: shift,
+                bits: 64,
+            },
+            64,
+        );
+        bit = binary(
+            BinaryOp::And,
+            bit,
+            Value::Constant { value: 1, bits: 64 },
+            64,
+        );
+        if let Some(mask) = &opmask {
+            let kbit = mask_bit_value(mask, lane)?;
+            if zeroing {
+                bit = binary(BinaryOp::And, bit, kbit, 64);
+            } else {
+                let old = mask_bit_value(&destination, lane)?;
+                let keep = binary(BinaryOp::And, bit, kbit.clone(), 64);
+                let clear = binary(
+                    BinaryOp::Xor,
+                    kbit,
+                    Value::Constant { value: 1, bits: 64 },
+                    64,
+                );
+                let preserved = binary(BinaryOp::And, old, clear, 64);
+                bit = binary(BinaryOp::Or, keep, preserved, 64);
+            }
+        }
+        if lane > 0 {
+            bit = binary(
+                BinaryOp::ShiftLeft,
+                bit,
+                Value::Constant {
+                    value: u64::from(lane),
+                    bits: 64,
+                },
+                64,
+            );
+        }
+        terms.push(bit);
+    }
+    let value = or_all_width(terms, 64);
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::Write {
+            destination: Location::Register { slice: destination },
+            value,
+            zero_extend_upper: false,
+        }],
+    ))
+}
+
+fn mask_root_value(slice: &RegisterSlice) -> Value {
+    read(Location::Register {
+        slice: slice.clone(),
+    })
+}
+
+fn mask_write(slice: RegisterSlice, value: Value) -> (LiftStatus, Vec<Effect>) {
+    (
+        LiftStatus::Exact,
+        vec![Effect::Write {
+            destination: Location::Register { slice },
+            value,
+            zero_extend_upper: false,
+        }],
+    )
+}
+
+fn k_movq(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 2 {
+        return None;
+    }
+    match (instruction.op0_kind(), instruction.op1_kind()) {
+        (OpKind::Register, OpKind::Register) => {
+            let destination = mask_register(instruction.op0_register())?;
+            let source = mask_register(instruction.op1_register())?;
+            Some(mask_write(destination, mask_root_value(&source)))
+        }
+        _ => None,
+    }
+}
+
+fn k_movd(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 2 {
+        return None;
+    }
+    match (instruction.op0_kind(), instruction.op1_kind()) {
+        (OpKind::Register, OpKind::Register) => {
+            if is_mask_register(instruction.op0_register()) {
+                let destination = mask_register(instruction.op0_register())?;
+                let slice = register_slice_for(instruction, instruction.op1_register())?;
+                let source = RegisterSlice {
+                    root: slice.root,
+                    low_bit: 0,
+                    bits: 32,
+                };
+                let value = mask_root_value(&source);
+                Some(mask_write(destination, value))
+            } else {
+                let destination = register_slice_for(instruction, instruction.op0_register())?;
+                let source = mask_register(instruction.op1_register())?;
+                let destination = Location::Register { slice: destination };
+                let bits = match &destination {
+                    Location::Register { slice } => u16::from(slice.bits),
+                    Location::Memory { .. } => return None,
+                };
+                if !matches!(bits, 32 | 64) {
+                    return None;
+                }
+                let low = read(Location::Register {
+                    slice: RegisterSlice {
+                        root: source.root,
+                        low_bit: 0,
+                        bits: 32,
+                    },
+                });
+                let value = if bits > 32 {
+                    Value::Extend {
+                        value: Box::new(low),
+                        bits,
+                        signed: false,
+                    }
+                } else {
+                    low
+                };
+                let zero_extend_upper = zero_extends(&destination);
+                Some((
+                    LiftStatus::Exact,
+                    vec![Effect::Write {
+                        destination,
+                        value,
+                        zero_extend_upper,
+                    }],
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KLogic {
+    Or,
+    Xnor,
+}
+
+fn k_logic(instruction: &Instruction, bits: u16, op: KLogic) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 3 {
+        return None;
+    }
+    let destination = mask_register(instruction.op0_register())?;
+    let left = mask_register(instruction.op1_register())?;
+    let right = mask_register(instruction.op2_register())?;
+    let mask = Value::Constant {
+        value: if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        },
+        bits: 64,
+    };
+    let a = binary(BinaryOp::And, mask_root_value(&left), mask.clone(), 64);
+    let b = binary(BinaryOp::And, mask_root_value(&right), mask.clone(), 64);
+    let value = match op {
+        KLogic::Or => binary(BinaryOp::Or, a, b, 64),
+        KLogic::Xnor => binary(BinaryOp::Xor, binary(BinaryOp::Xor, a, b, 64), mask, 64),
+    };
+    Some(mask_write(destination, value))
+}
+
+fn k_test(instruction: &Instruction, bits: u16) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 2 {
+        return None;
+    }
+    let left = mask_register(instruction.op0_register())?;
+    let right = mask_register(instruction.op1_register())?;
+    let low = |slice: &RegisterSlice| -> Value {
+        read(Location::Register {
+            slice: RegisterSlice {
+                root: slice.root.clone(),
+                low_bit: 0,
+                bits: bits as u8,
+            },
+        })
+    };
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::Flags {
+            op: BinaryOp::Or,
+            rule: crate::ir::FlagRule::X86KorTest,
+            left: low(&left),
+            right: low(&right),
+            bits,
+        }],
+    ))
+}
+
+fn k_shift_right(instruction: &Instruction, bits: u16) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 3 {
+        return None;
+    }
+    let destination = mask_register(instruction.op0_register())?;
+    let source = mask_register(instruction.op1_register())?;
+    let amount = immediate(instruction, 2)?;
+    let mask = Value::Constant {
+        value: if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        },
+        bits: 64,
+    };
+    let value = binary(BinaryOp::And, mask_root_value(&source), mask, 64);
+    let value = binary(
+        BinaryOp::ShiftRight,
+        value,
+        Value::Constant {
+            value: amount,
+            bits: 64,
+        },
+        64,
+    );
+    Some(mask_write(destination, value))
+}
+
+fn vtest(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 2 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let source = instruction.op0_register();
+    let width = register_bits(source)?;
+    let left = VectorOperand::from_operand(instruction, 0, Some(width))?;
+    let right = VectorOperand::from_operand(instruction, 1, Some(width))?;
+    let element_bits = if instruction.mnemonic() == Mnemonic::Vtestps {
+        32u16
+    } else {
+        64u16
+    };
+    let lanes = width / element_bits;
+    let sign_mask = |operand: &VectorOperand| -> Option<Value> {
+        let mut terms = Vec::with_capacity(usize::from(lanes));
+        for lane in 0..lanes {
+            let value = operand.lane(u64::from(lane), element_bits)?;
+            let mut bit = binary(
+                BinaryOp::ShiftRight,
+                value,
+                Value::Constant {
+                    value: u64::from(element_bits - 1),
+                    bits: 64,
+                },
+                64,
+            );
+            bit = binary(
+                BinaryOp::And,
+                bit,
+                Value::Constant { value: 1, bits: 64 },
+                64,
+            );
+            if lane > 0 {
+                bit = binary(
+                    BinaryOp::ShiftLeft,
+                    bit,
+                    Value::Constant {
+                        value: u64::from(lane),
+                        bits: 64,
+                    },
+                    64,
+                );
+            }
+            terms.push(bit);
+        }
+        Some(or_all_width(terms, 64))
+    };
+    let left_mask = sign_mask(&left)?;
+    let right_mask = sign_mask(&right)?;
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::Flags {
+            op: BinaryOp::And,
+            rule: crate::ir::FlagRule::X86SignTest,
+            left: left_mask,
+            right: right_mask,
+            bits: 64,
+        }],
+    ))
+}
+
+fn permute_two_dwords(
+    instruction: &Instruction,
+    table_in_destination: bool,
+) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 3 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if !destination.is_ymm() || destination.number() >= 32 {
+        return None;
+    }
+    let number = destination.number();
+    let first = VectorOperand::from_operand(instruction, 1, Some(256))?;
+    let second = VectorOperand::from_operand(instruction, 2, Some(256))?;
+    let destination_operand = VectorOperand::Register { number, bits: 256 };
+    let (indices, table1, table2) = if table_in_destination {
+        (&first, &destination_operand, &second)
+    } else {
+        (&destination_operand, &first, &second)
+    };
+    let sources = [
+        table1.read_bits(0, HALF_BITS)?,
+        table1.read_bits(HALF_BITS, HALF_BITS)?,
+        table2.read_bits(0, HALF_BITS)?,
+        table2.read_bits(HALF_BITS, HALF_BITS)?,
+    ];
+    let low_indices = indices.read_bits(0, HALF_BITS)?;
+    let high_indices = indices.read_bits(HALF_BITS, HALF_BITS)?;
+    let low = Value::PackedPermuteTwoDwords {
+        indices: Box::new(low_indices),
+        sources: Box::new(sources.clone()),
+    };
+    let high = Value::PackedPermuteTwoDwords {
+        indices: Box::new(high_indices),
+        sources: Box::new(sources),
+    };
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::WritePair {
+            first: Location::Register {
+                slice: whole_slice(number, 0),
+            },
+            first_value: Box::new(low),
+            second: Location::Register {
+                slice: whole_slice(number, 1),
+            },
+            second_value: Box::new(high),
+        }],
+    ))
+}
+
+fn shufi64x2(instruction: &Instruction) -> Option<(LiftStatus, Vec<Effect>)> {
+    if instruction.op_count() != 4 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if !destination.is_ymm() || destination.number() >= 32 {
+        return None;
+    }
+    let number = destination.number();
+    let left = VectorOperand::from_operand(instruction, 1, Some(256))?;
+    let right = VectorOperand::from_operand(instruction, 2, Some(256))?;
+    let imm = immediate(instruction, 3)?;
+    let low = left.read_bits(((imm & 1) * u64::from(HALF_BITS)) as u16, HALF_BITS)?;
+    let high = right.read_bits((((imm >> 1) & 1) * u64::from(HALF_BITS)) as u16, HALF_BITS)?;
+    Some((
+        LiftStatus::Exact,
+        vec![Effect::WritePair {
+            first: Location::Register {
+                slice: whole_slice(number, 0),
+            },
+            first_value: Box::new(low),
+            second: Location::Register {
+                slice: whole_slice(number, 1),
+            },
+            second_value: Box::new(high),
         }],
     ))
 }

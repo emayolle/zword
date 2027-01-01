@@ -999,6 +999,7 @@ fn effect_access(
             element_bits,
             index,
             mask,
+            opmask,
             destination,
             ..
         } => {
@@ -1006,16 +1007,16 @@ fn effect_access(
                 || !matches!(element_bits, 32)
                 || !matches!(index_bits, 32 | 64)
                 || index.is_empty()
-                || mask.is_empty()
                 || destination.is_empty()
+                || (mask.is_empty() && opmask.is_none())
             {
                 return Err(SsaIssue::SourceSchema);
             }
-            for slice in index {
+            for slice in index.iter() {
                 access.reads.insert(register(&slice.root));
             }
             for slices in [mask, destination] {
-                for slice in slices {
+                for slice in slices.iter() {
                     if slice.low_bit != 0 || slice.bits != slice.root_bits() {
                         return Err(SsaIssue::SourceSchema);
                     }
@@ -1024,6 +1025,9 @@ fn effect_access(
             }
             if let Some(base) = base {
                 access.reads.insert(register(&base.root));
+            }
+            if let Some(opmask) = opmask {
+                access.reads.insert(register(&opmask.root));
             }
             access.reads.insert(Variable::Memory);
             let mut writes = Vec::new();
@@ -1034,37 +1038,82 @@ fn effect_access(
                 }
                 writes.push(root);
             }
+            if let Some(opmask) = opmask {
+                let root = register(&opmask.root);
+                if writes.contains(&root) {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                writes.push(root);
+            }
             access.writes = Writes::Many(writes.into_boxed_slice());
+        }
+        Effect::X86Scatter {
+            base,
+            index_bits,
+            element_bits,
+            index,
+            mask,
+            data,
+            ..
+        } => {
+            if schema_version < crate::ir::NATIVE_COVERAGE_IR_SCHEMA_VERSION
+                || !matches!(element_bits, 32)
+                || !matches!(index_bits, 32 | 64)
+                || index.is_empty()
+                || data.is_empty()
+            {
+                return Err(SsaIssue::SourceSchema);
+            }
+            for slice in index.iter().chain(data.iter()) {
+                if slice.low_bit != 0 || slice.bits != slice.root_bits() {
+                    return Err(SsaIssue::SourceSchema);
+                }
+                access.reads.insert(register(&slice.root));
+            }
+            access.reads.insert(register(&mask.root));
+            if let Some(base) = base {
+                access.reads.insert(register(&base.root));
+            }
+            access.reads.insert(Variable::Memory);
+            access.writes = Writes::Many(Box::new([Variable::Memory, register(&mask.root)]));
         }
         Effect::X86MaskedMove {
             store,
             address,
             element_bits,
             mask,
+            opmask,
+            zeroing,
             data,
         } => {
             if schema_version < crate::ir::NATIVE_COVERAGE_IR_SCHEMA_VERSION
-                || !matches!(element_bits, 32)
-                || mask.is_empty()
-                || mask.len() != data.len()
+                || !matches!(element_bits, 8 | 16 | 32 | 64)
+                || data.is_empty()
+                || (opmask.is_none() && (mask.is_empty() || mask.len() != data.len()))
             {
                 return Err(SsaIssue::SourceSchema);
             }
             address_reads(address, &mut access.reads);
-            for slices in [mask, data] {
-                for slice in slices {
-                    if slice.low_bit != 0 || slice.bits != slice.root_bits() {
-                        return Err(SsaIssue::SourceSchema);
-                    }
-                    access.reads.insert(register(&slice.root));
+            for slice in mask.iter().chain(data.iter()) {
+                if slice.low_bit != 0 || slice.bits != slice.root_bits() {
+                    return Err(SsaIssue::SourceSchema);
                 }
+                access.reads.insert(register(&slice.root));
+            }
+            if let Some(opmask) = opmask {
+                access.reads.insert(register(&opmask.root));
             }
             if *store {
                 access.reads.insert(Variable::Memory);
                 access.writes = Writes::One(Variable::Memory);
             } else {
+                if !*zeroing {
+                    for slice in data.iter() {
+                        access.reads.insert(register(&slice.root));
+                    }
+                }
                 let mut writes = Vec::new();
-                for slice in data {
+                for slice in data.iter() {
                     let root = register(&slice.root);
                     if writes.contains(&root) {
                         return Err(SsaIssue::SourceSchema);
@@ -2126,6 +2175,10 @@ fn value_reads_each<'a>(
             }
             Value::PackedPermuteDwords { indices, low, high } => {
                 pending.extend([indices.as_ref(), low.as_ref(), high.as_ref()]);
+            }
+            Value::PackedPermuteTwoDwords { indices, sources } => {
+                pending.push(indices);
+                pending.extend(sources.iter());
             }
             Value::PackedShuffleBytes { value, control } => {
                 pending.extend([value.as_ref(), control.as_ref()]);
